@@ -1,0 +1,516 @@
+"""回复后处理：规则或模型断句、段落合并、颜文字保护与打字时长。"""
+
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+import asyncio
+import random
+import re
+
+from ...common.logger import get_logger
+from ...config.config import global_config
+from .llm_sentence_splitter import _extract_trailing_comma, split_text_with_llm
+
+logger = get_logger("chat_utils")
+
+
+@dataclass(frozen=True)
+class ProcessedResponseSegment:
+    """回复后处理产生的单条消息及其发送提示。"""
+
+    text: str
+    quote_previous: bool = False
+    # 原始文本中紧跟本段的分隔符；多条消息被压缩合并为一条时，用它恢复句间的停顿
+    separator: str = ""
+    # 纠正内容始终独占一条消息，不依赖是否启用引用。
+    is_correction: bool = False
+
+
+def is_english_letter(char: str) -> bool:
+    """检查字符是否为英文字母（忽略大小写）"""
+    return "a" <= char.lower() <= "z"
+
+
+def _split_into_sentence_segments(text: str) -> List[Tuple[str, str]]:
+    """将文本分割成 (句子, 尾随分隔符) 元组，并根据概率合并
+    1. 识别分割点（, ， 。 ; 空格），但如果分割点左右都是英文字母则不分割。
+    2. 将文本分割成 (内容, 分隔符) 的元组。
+    3. 根据原始文本长度计算合并概率，概率性地合并相邻段落。
+    注意：此函数假定颜文字已在上层被保护。
+    Args:
+        text: 要分割的文本字符串 (假定颜文字已被保护)
+    Returns:
+        List[Tuple[str, str]]: 分割和合并后的 (句子, 尾随分隔符) 列表，
+        尾随分隔符是原始文本中紧跟该句的分隔符（最后一句为空字符串），
+        供后续把多句压缩回一条消息时恢复句间停顿。
+    """
+    # 预处理：处理多余的换行符
+    # 1. 将连续的换行符替换为单个换行符（保留换行符用于分割）
+    text = re.sub(r"\n\s*\n+", "\n", text)
+    # 2. 处理换行符和其他分隔符的组合（保留换行符，删除其他分隔符）
+    text = re.sub(r"\n\s*([，,。;\s])", r"\n\1", text)
+    text = re.sub(r"([，,。;\s])\s*\n", r"\1\n", text)
+
+    # 处理两个汉字中间的换行符（保留换行符，不替换为句号，让换行符强制分割）
+    # text = re.sub(r"([\u4e00-\u9fff])\n([\u4e00-\u9fff])", r"\1。\2", text)  # 注释掉，保留换行符用于分割
+
+    len_text = len(text)
+    if len_text < 3:
+        if random.random() < 0.01:
+            return [(char, "") for char in text]
+        return [(text, "")]
+
+    # 先标记哪些位置位于成对引号内部，避免在引号内部进行句子分割
+    # 支持的引号包括：中英文单/双引号和常见中文书名号/引号
+    quote_chars = {
+        '"',
+        "'",
+        "“",
+        "”",
+        "‘",
+        "’",
+        "「",
+        "」",
+        "『",
+        "』",
+    }
+    inside_quote = [False] * len_text
+    in_quote = False
+    current_quote_char = ""
+    for idx, ch in enumerate(text):
+        if ch in quote_chars:
+            # 遇到引号时切换状态（英文引号本身开闭相同，用同一个字符表示）
+            if not in_quote:
+                in_quote = True
+                current_quote_char = ch
+                inside_quote[idx] = False
+            else:
+                # 只有遇到同一类引号才视为关闭
+                if ch == current_quote_char or ch in {'"', "'"} and current_quote_char in {'"', "'"}:
+                    in_quote = False
+                    current_quote_char = ""
+                inside_quote[idx] = False
+        else:
+            inside_quote[idx] = in_quote
+
+    # 定义分隔符（包含换行符）
+    separators = {"，", ",", " ", "。", ";", "\n"}
+    segments = []
+    current_segment = ""
+
+    # 1. 分割成 (内容, 分隔符) 元组
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char in separators:
+            # 引号内部一律不作为分割点（包括换行）
+            if inside_quote[i]:
+                can_split = False
+            else:
+                # 换行符在不在引号内时都强制分割
+                if char == "\n":
+                    can_split = True
+                else:
+                    # 检查分割条件
+                    can_split = True
+                    # 检查分隔符左右是否有冒号（中英文），如果有则不分割
+                    if i > 0:
+                        prev_char = text[i - 1]
+                        if prev_char in {":", "："}:
+                            can_split = False
+                    if i < len(text) - 1:
+                        next_char = text[i + 1]
+                        if next_char in {":", "："}:
+                            can_split = False
+
+                    # 如果左右没有冒号，再检查空格的特殊情况
+                    if can_split and char == " " and i > 0 and i < len(text) - 1:
+                        prev_char = text[i - 1]
+                        next_char = text[i + 1]
+                        dash_chars = {"-", "—"}
+                        if prev_char in dash_chars or next_char in dash_chars:
+                            can_split = False
+                        else:
+                            # 不分割数字和数字、数字和英文、英文和数字、英文和英文之间的空格
+                            prev_is_alnum = prev_char.isdigit() or is_english_letter(prev_char)
+                            next_is_alnum = next_char.isdigit() or is_english_letter(next_char)
+                            if prev_is_alnum and next_is_alnum:
+                                can_split = False
+
+            if can_split:
+                # 只有当当前段不为空时才添加
+                if current_segment:
+                    segments.append((current_segment, char))
+                # 如果当前段为空，但分隔符是空格或换行符，则也添加一个空段（保留分隔符）
+                elif char in {" ", "\n"}:
+                    segments.append(("", char))
+                current_segment = ""
+            else:
+                # 不分割，将分隔符加入当前段
+                current_segment += char
+        else:
+            current_segment += char
+        i += 1
+
+    # 添加最后一个段（没有后续分隔符）
+    if current_segment:
+        segments.append((current_segment, ""))
+
+    # 过滤掉完全空的段（内容和分隔符都为空）
+    segments = [(content, sep) for content, sep in segments if content or sep]
+
+    # 如果分割后为空（例如，输入全是分隔符且不满足保留条件），恢复颜文字并返回
+    # 如果原始文本非空，则返回原始文本（可能只包含未被分割的字符或颜文字占位符）
+    if not segments:
+        return [(text, "")] if text else []
+
+    # 2. 概率合并
+    if len_text < 12:
+        split_strength = 0.2
+    elif len_text < 32:
+        split_strength = 0.6
+    else:
+        split_strength = 0.7
+    # 合并概率与分割强度相反
+    merge_probability = 1.0 - split_strength
+
+    merged_segments = []
+    idx = 0
+    while idx < len(segments):
+        current_content, current_sep = segments[idx]
+
+        # 检查是否可以与下一段合并
+        # 条件：不是最后一段，且随机数小于合并概率，且当前段有内容（避免合并空段）
+        if idx + 1 < len(segments) and current_content and current_sep != "\n" and random.random() < merge_probability:
+            next_content, next_sep = segments[idx + 1]
+            # 合并: (内容1 + 分隔符1 + 内容2, 分隔符2)
+            # 只有当下一段也有内容时才合并文本，否则只传递分隔符
+            if next_content:
+                merged_content = current_content + current_sep + next_content
+                merged_segments.append((merged_content, next_sep))
+            else:  # 下一段内容为空，只保留当前内容和下一段的分隔符
+                merged_segments.append((current_content, next_sep))
+
+            idx += 2  # 跳过下一段，因为它已被合并
+        else:
+            # 不合并，直接添加当前段
+            merged_segments.append((current_content, current_sep))
+            idx += 1
+
+    # 提取最终的句子内容（保留尾随分隔符，供压缩拼接时恢复停顿）
+    sentence_segments = [(content, sep) for content, sep in merged_segments if content]  # 只保留有内容的段
+
+    # 清理可能引入的空字符串和仅包含空白的字符串
+    sentence_segments = [
+        (sentence, sep) for sentence, sep in sentence_segments if sentence.strip()
+    ]  # 过滤掉空字符串以及仅包含空白（如换行符、空格）的字符串
+    sentence_segments = [
+        (normalized_sentence, sep)
+        for sentence, sep in sentence_segments
+        if (normalized_sentence := re.sub(r"[^\S\r\n]*[\r\n]+[^\S\r\n]*", " ", sentence).strip())
+    ]
+
+    logger.debug(f"分割并合并后的句子: {[sentence for sentence, _sep in sentence_segments]}")
+    return sentence_segments
+
+
+def _merge_processed_segments_to_max_count(
+    segments: List[ProcessedResponseSegment],
+    max_count: int,
+) -> List[ProcessedResponseSegment]:
+    """压缩回复段数量；纠正内容独占消息所需的边界优先于条数上限。"""
+
+    if len(segments) <= max_count:
+        return segments
+    if max_count <= 0:
+        return []
+
+    segment_count = len(segments)
+    group_starts = {0}
+    for index, segment in enumerate(segments):
+        if segment.is_correction or segment.quote_previous:
+            # 同时保留纠正段前后的边界，避免它吞入后续正文；上限不足时也不能舍弃。
+            group_starts.add(index)
+            if index + 1 < segment_count:
+                group_starts.add(index + 1)
+
+    # 在保留纠正消息边界后，沿用原来的均匀分组策略填充其余可用分组。
+    evenly_spaced_starts: List[int] = []
+    start_index = 0
+    for group_index in range(max_count):
+        remaining_segments = segment_count - start_index
+        remaining_groups = max_count - group_index
+        group_size = (remaining_segments + remaining_groups - 1) // remaining_groups
+        evenly_spaced_starts.append(start_index)
+        start_index += group_size
+
+    for candidate_start in evenly_spaced_starts:
+        if len(group_starts) >= max_count:
+            break
+        group_starts.add(candidate_start)
+
+    sorted_starts = sorted(group_starts)
+    merged_segments: List[ProcessedResponseSegment] = []
+    for group_index, group_start in enumerate(sorted_starts):
+        group_end = sorted_starts[group_index + 1] if group_index + 1 < len(sorted_starts) else segment_count
+        group = segments[group_start:group_end]
+        # 组内多段被压缩为一条消息时，补回各段尾随的分隔符，避免多句硬拼接成无标点的一整坨
+        merged_text_parts: List[str] = []
+        for position, segment in enumerate(group):
+            merged_text_parts.append(segment.text)
+            if position < len(group) - 1:
+                merged_text_parts.append(segment.separator)
+        merged_segments.append(
+            ProcessedResponseSegment(
+                text="".join(merged_text_parts),
+                quote_previous=group[0].quote_previous,
+                separator=group[-1].separator,
+                is_correction=group[0].is_correction,
+            )
+        )
+
+    return merged_segments
+
+
+def _get_random_default_reply() -> str:
+    """获取随机默认回复"""
+    default_replies = [
+        f"{global_config.bot.nickname}不知道哦",
+        f"{global_config.bot.nickname}不知道",
+        "不知道哦",
+        "不知道",
+        "不晓得",
+        "懒得说",
+        "()",
+    ]
+    return random.choice(default_replies)
+
+
+@dataclass(frozen=True)
+class _PreparedResponse:
+    segments: List[ProcessedResponseSegment]
+    overflow_text: Optional[str] = None
+    kaomoji_mapping: Optional[Dict[str, str]] = None
+
+
+def _prepare_rule_response(text: str, enable_splitter: bool) -> _PreparedResponse:
+    if not global_config.response_post_process.enable_response_post_process:
+        return _PreparedResponse([ProcessedResponseSegment(text)])
+
+    # 先保护颜文字
+    if global_config.response_splitter.enable_kaomoji_protection:
+        protected_text, kaomoji_mapping = protect_kaomoji(text)
+        logger.debug(f"保护颜文字后的文本: {protected_text}")
+    else:
+        protected_text = text
+        kaomoji_mapping = {}
+    cleaned_text = protected_text
+    if global_config.response_post_process.remove_bracket_content:
+        # 提取被 () 或 [] 或 （）包裹且包含中文的内容
+        pattern = re.compile(r"[(\[（](?=.*[一-鿿]).*?[)\]）]")
+        # 去除 () 和 [] 及其包裹的内容
+        cleaned_text = pattern.sub("", protected_text).strip()
+
+    if cleaned_text == "":
+        return _PreparedResponse([ProcessedResponseSegment("呃呃")])
+
+    logger.debug(f"{text}去除括号处理后的文本: {cleaned_text}")
+
+    # 对清理后的文本进行进一步处理
+    max_length = global_config.response_splitter.max_length * 2
+    # 如果基本上是中文，则进行长度过滤
+    if get_western_ratio(cleaned_text) < 0.1 and len(cleaned_text) > max_length:
+        logger.warning(f"回复过长 ({len(cleaned_text)} 字符)，返回默认回复")
+        return _PreparedResponse([ProcessedResponseSegment(_get_random_default_reply())])
+
+    if global_config.response_splitter.enable and enable_splitter:
+        split_sentences = _split_into_sentence_segments(cleaned_text)
+    else:
+        split_sentences = [(cleaned_text, "")]
+
+    return _PreparedResponse(
+        [ProcessedResponseSegment(sentence, separator=separator) for sentence, separator in split_sentences],
+        overflow_text=cleaned_text,
+        kaomoji_mapping=kaomoji_mapping,
+    )
+
+
+def _finish_response(
+    prepared: _PreparedResponse, segments: List[ProcessedResponseSegment]
+) -> List[ProcessedResponseSegment]:
+    if prepared.overflow_text is None:
+        return segments
+    splitter = global_config.response_splitter
+    if len(segments) > splitter.max_sentence_num:
+        if not splitter.enable_overflow_return_all:
+            logger.warning("分割后消息数量过多 (%s 条)，返回默认回复", len(segments))
+            return [ProcessedResponseSegment(_get_random_default_reply())]
+        logger.warning("分割后消息数量过多 (%s 条)，直接返回原文", len(segments))
+        segments = [ProcessedResponseSegment(prepared.overflow_text)]
+
+    segments = _merge_processed_segments_to_max_count(segments, splitter.max_split_num)
+
+    # 保留尾随分隔符和纠正标记，只恢复各段中的颜文字占位符。
+    if prepared.kaomoji_mapping:
+        recovered_sentences = recover_kaomoji([segment.text for segment in segments], prepared.kaomoji_mapping)
+        segments = [
+            ProcessedResponseSegment(
+                text=recovered_text,
+                quote_previous=segment.quote_previous,
+                separator=segment.separator,
+                is_correction=segment.is_correction,
+            )
+            for segment, recovered_text in zip(segments, recovered_sentences, strict=True)
+        ]
+    return segments
+
+
+async def process_llm_response_segments_async(
+    text: str,
+    enable_splitter: bool = True,
+    *,
+    complete: Callable[[str], Awaitable[str]],
+) -> List[ProcessedResponseSegment]:
+    """在 AstrBot 装饰阶段完成分段与压缩，错字由独立的发送钩子处理。"""
+    text = text.strip()
+    if not text:
+        return []
+    splitter = global_config.response_splitter
+    if (
+        splitter.mode == "llm"
+        and global_config.response_post_process.enable_response_post_process
+        and splitter.enable
+        and enable_splitter
+    ):
+        try:
+            # 短回复不额外请求模型，仍按同一规则处理段尾逗号。
+            if len(text) > splitter.max_length or len(_split_into_sentence_segments(text)) > splitter.max_sentence_num:
+                split_sentences = await split_text_with_llm(text, complete)
+            else:
+                split_sentences = [_extract_trailing_comma(text)]
+        except Exception as exc:
+            logger.warning(f"LLM 断句失败，本次回复不断句：{exc}")
+            split_sentences = [(text, "")]
+        prepared = _PreparedResponse(
+            [ProcessedResponseSegment(sentence, separator=separator) for sentence, separator in split_sentences],
+            overflow_text=text,
+        )
+    else:
+        prepared = await asyncio.to_thread(_prepare_rule_response, text, enable_splitter)
+
+    segments = prepared.segments
+    return await asyncio.to_thread(_finish_response, prepared, segments)
+
+
+def calculate_typing_time(
+    input_string: str,
+    chinese_time: float = 0.3,
+    english_time: float = 0.15,
+    is_emoji: bool = False,
+    is_image: bool = False,
+) -> float:
+    """
+    计算输入字符串所需的时间，中文和英文字符有不同的输入时间
+        input_string (str): 输入的字符串
+        chinese_time (float): 中文字符的输入时间，默认为0.3秒
+        english_time (float): 英文字符的输入时间，默认为0.15秒
+        is_emoji (bool): 是否为emoji，默认为False
+        is_image (bool): 是否为纯图片消息，默认为False
+
+    特殊情况：
+    - 如果只有一个中文字符，将使用3倍的中文输入时间
+    - 单个汉字另加回车时间0.3秒
+    - 如果is_emoji或is_image为True，将使用固定1秒的输入时间，再应用打字速度配置
+    """
+    typing_speed = global_config.response_post_process.typing_speed
+    if typing_speed <= 0:
+        return 0
+
+    # 计算中文字符数
+    chinese_chars = sum("\u4e00" <= char <= "\u9fff" for char in input_string)
+
+    # 如果只有一个中文字符，使用3倍时间
+    if not (is_emoji or is_image) and chinese_chars == 1 and len(input_string.strip()) == 1:
+        return chinese_time * 3 + 0.3  # 加上回车时间
+
+    # 正常计算所有字符的输入时间
+    total_time = 0.0
+    for char in input_string:
+        total_time += chinese_time if "\u4e00" <= char <= "\u9fff" else english_time
+    if is_emoji or is_image:
+        total_time = 1
+    total_time *= typing_speed
+    return total_time
+
+
+def protect_kaomoji(sentence: str) -> Tuple[str, Dict[str, str]]:
+    """
+    识别并保护句子中的颜文字（含括号与无括号），将其替换为占位符，
+    并返回替换后的句子和占位符到颜文字的映射表。
+    Args:
+        sentence (str): 输入的原始句子
+    Returns:
+        tuple: (处理后的句子, {占位符: 颜文字})
+    """
+    kaomoji_pattern = re.compile(
+        r"("
+        r"[(\[（【]"  # 左括号
+        r"[^()\[\]（）【】]*?"  # 非括号字符（惰性匹配）
+        r"[^一-龥a-zA-Z0-9\s]"  # 非中文、非英文、非数字、非空格字符（必须包含至少一个）
+        r"[^()\[\]（）【】]*?"  # 非括号字符（惰性匹配）
+        r"[)\]）】"  # 右括号
+        r"]"
+        r")"
+        r"|"
+        r"([▼▽・ᴥω･﹏^><≧≦￣｀´∀ヮДд︿﹀へ｡ﾟ╥╯╰︶︹•⁄]{2,15})"
+    )
+
+    kaomoji_matches = kaomoji_pattern.findall(sentence)
+    placeholder_to_kaomoji = {}
+
+    for match in kaomoji_matches:
+        kaomoji = match[0] or match[1]
+        if kaomoji.startswith("[表情包") and kaomoji.endswith("]"):
+            continue
+        idx = len(placeholder_to_kaomoji)
+        placeholder = f"__KAOMOJI_{idx}__"
+        sentence = sentence.replace(kaomoji, placeholder, 1)
+        placeholder_to_kaomoji[placeholder] = kaomoji
+
+    return sentence, placeholder_to_kaomoji
+
+
+def recover_kaomoji(sentences: List[str], placeholder_to_kaomoji: Dict[str, str]) -> List[str]:
+    """
+    根据映射表恢复句子中的颜文字。
+    Args:
+        sentences (list): 含有占位符的句子列表
+        placeholder_to_kaomoji (dict): 占位符到颜文字的映射表
+    Returns:
+        list: 恢复颜文字后的句子列表
+    """
+    recovered_sentences = []
+    for sentence in sentences:
+        for placeholder, kaomoji in placeholder_to_kaomoji.items():
+            sentence = sentence.replace(placeholder, kaomoji)
+        recovered_sentences.append(sentence)
+    return recovered_sentences
+
+
+def get_western_ratio(paragraph: str) -> float:
+    """计算段落中字母数字字符的西文比例
+    原理：检查段落中字母数字字符的西文比例
+    通过is_english_letter函数判断每个字符是否为西文
+    只检查字母数字字符，忽略标点符号和空格等非字母数字字符
+
+    Args:
+        paragraph: 要检查的文本段落
+
+    Returns:
+        float: 西文字符比例(0.0-1.0)，如果没有字母数字字符则返回0.0
+    """
+    alnum_chars = [char for char in paragraph if char.isalnum()]
+    if not alnum_chars:
+        return 0.0
+
+    western_count = sum(bool(is_english_letter(char)) for char in alnum_chars)
+    return western_count / len(alnum_chars)

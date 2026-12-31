@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN" data-dashboard-style="millennium">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<link rel="stylesheet" href="./dashboard.css" />
+<style>
+  [data-dashboard-slider] { touch-action: none; }
+  [data-config-row="bot-identity"] {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  }
+  [data-config-field-path="bot.alias_names"] { height: 100%; }
+  [data-dynamic-field="bot.nickname"],
+  [data-config-field-path="bot.alias_names"] > div {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+  [data-dynamic-field="bot.nickname"] > :last-child,
+  [data-config-field-path="bot.alias_names"] button { margin-top: auto; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

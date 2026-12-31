@@ -1,0 +1,253 @@
+"""宿主接入边界：学习作用域、证据、工具历史和媒体。"""
+
+from astrbot.core.agent.tool import FunctionTool
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, MagicMock, patch
+import json
+import sqlite3
+
+from maibot.astrbot_compat.core.planner_tools import PlannerTurn
+from maibot.astrbot_compat.utils import MESSAGE_ID_PREFIX, PlannerTraceStore
+from maibot.main import MaiBot
+from maibot.src.chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
+from maibot.src.common.data_models.message_component_data_model import MessageSequence
+from maibot.src.config.config import global_config
+from maibot.src.learners.expression_learner import ExpressionLearner
+from maibot.src.learners.jargon_learner import JargonLearner
+from maibot.src.maisaka.context.image_attachment import resolve_context_image
+from maibot.src.maisaka.context.planner_history import planner_history
+from maibot.src.maisaka.chat_loop_service import build_decision_context
+from maibot.src.services.memory_flow_service import PersonFactWritebackService
+from maibot.src.storage import MemoryStore
+
+
+class FeatureExtensionsTest(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.store = MemoryStore(self.root / "features.db")
+        self.addCleanup(self.store.close)
+
+    def test_jargon_local_global_and_revocation(self) -> None:
+        for chat, meaning in (("A", "橙子"), ("B", "苹果")):
+            item = self.store.upsert_jargon(chat, "飞花", sources=[("1", meaning)])
+            self.store.update_jargon(item["id"], meaning, is_jargon=True)
+            self.assertEqual(self.store.list_injectable_jargons(chat)[0]["meaning"], meaning)
+        self.assertEqual(len(self.store.all_jargons(search="飞花")), 2)
+        with patch.object(global_config.jargon, "jargon_groups", "A,C\nB,D"):
+            self.assertEqual(self.store.list_injectable_jargons("C")[0]["meaning"], "橙子")
+            self.assertEqual(self.store.list_injectable_jargons("D")[0]["meaning"], "苹果")
+            self.assertEqual(self.store.jargon_sources(item["id"], "D"), [])
+        self.assertEqual(self.store.list_injectable_jargons("C"), [])
+        self.store.update_jargon(item["id"], "苹果", is_global=True)
+        self.assertEqual(self.store.list_injectable_jargons("C")[0]["meaning"], "苹果")
+        self.store.delete_jargons([item["id"]])
+        self.assertEqual(self.store.jargon_sources(item["id"], "B"), [])
+
+    async def test_select_review_and_self_exclusion(self) -> None:
+        model = AsyncMock(return_value='{"selected_ids":[1,1,2,99]}')
+        learner = ExpressionLearner(self.store, model)
+        embed = AsyncMock(side_effect=lambda texts: [[1., 0.] for _ in texts])
+        for chat in ("A", "B"):
+            self.store.upsert_expression(chat, "告别", "下次聊")
+        pool = self.store.list_expressions("A") + self.store.list_expressions("B")
+        for _ in range(2):
+            selected = await learner.select_expressions("A", "再见", pool, embed, 3)
+            self.assertEqual([item["id"] for item in selected], [1])
+        self.assertEqual(embed.await_count, 3)
+        item = SessionMessage(session_id="A", message_id="m", message_info=MessageInfo(UserInfo("99", "自己")),
+                              raw_message=MessageSequence([]).text("飞花"), is_bot=True)
+        model.return_value = '[{"content":"飞花","id":"1"}]'
+        self.assertEqual((await JargonLearner(self.store, model).learn("A", [item])).accepted, 0)
+        model.return_value = '[{"situation":"告别","style":"拜拜","id":"1"}]'
+        self.assertEqual((await learner.learn("A", [item])).written, 0)
+        item.is_bot = False
+        with patch("maibot.src.learners.expression_learner.check_expression_suitability", return_value=(False, "不合适", None)):
+            self.assertEqual((await learner.learn("A", [item])).rejected, 1)
+        self.assertEqual(self.store.get_recent_ai_review_logs("A")[0]["reason"], "不合适")
+        self.assertFalse(self.store.get_recent_ai_review_logs("B"))
+        self.store.hooks.listeners["expression.learn.after_extract"].append(AsyncMock(return_value=False))
+        self.assertEqual((await learner.learn("A", [item], reflect=False)).written, 0)
+
+    async def test_expression_hooks_run_before_source_filter_and_ai_review(self) -> None:
+        source = SessionMessage(
+            session_id="A", message_id="1", message_info=MessageInfo(UserInfo("11", "甲")),
+            raw_message=MessageSequence([]).text("下次聊"),
+        )
+        model = AsyncMock(return_value=json.dumps([
+            {"situation": "告别", "style": "来源无效", "id": "2"},
+            {"situation": "告别", "style": "使用拜拜", "id": "1"},
+            {"situation": "告别", "style": "回聊", "id": "1"},
+        ]))
+        learner = ExpressionLearner(self.store, model)
+        after = AsyncMock(return_value=True)
+        before = AsyncMock(side_effect=[False, True])
+        self.store.hooks.listeners["expression.learn.after_extract"].append(after)
+        self.store.hooks.listeners["expression.learn.before_upsert"].append(before)
+        with patch(
+            "maibot.src.learners.expression_learner.check_expression_suitability", return_value=(True, "通过", None),
+        ) as review:
+            report = await learner.learn("A", [source])
+        review.assert_awaited_once_with(model, "告别", "回聊")
+        after.assert_awaited_once_with(session_id="A", items=[
+            {"situation": "告别", "style": "来源无效", "source_id": "2"},
+            {"situation": "告别", "style": "拜拜", "source_id": "1"},
+            {"situation": "告别", "style": "回聊", "source_id": "1"},
+        ])
+        self.assertEqual([call.kwargs["item"]["style"] for call in before.await_args_list], ["拜拜", "回聊"])
+        self.assertEqual((report.parsed, report.passed, report.rejected, report.written), (3, 2, 0, 1))
+        self.assertEqual([item["style"] for item in self.store.get_recent_ai_review_logs("A")], ["回聊"])
+        self.assertEqual([item["style"] for item in self.store.list_expressions("A")], ["回聊"])
+
+        model.return_value = json.dumps([{"situation": "告别", "style": "超额", "id": "1"}] * 21)
+        report = await learner.learn("A", [source])
+        self.assertTrue(report.over_limit)
+        after.assert_awaited_with(session_id="A", items=[])
+        self.assertEqual(before.await_count, 2)
+
+    async def test_tool_image_is_turn_local(self) -> None:
+        image = SimpleNamespace(type="image", data="iVBORw0KGgo=")
+        tool = FunctionTool(name="draw", description="绘图", parameters={},
+                            handler=AsyncMock(return_value=SimpleNamespace(content=[image])))
+        context = MagicMock()
+        context.get_config.return_value = {}
+        settings = dict(plugin=SimpleNamespace(context=context), session_id="A", user_id="u",
+                        event=SimpleNamespace(unified_msg_origin="A"),
+                        tool_specs=[{"name": "draw"}], passive_replyer=False, host_tools={"draw": tool})
+        turn = PlannerTurn(**settings)
+        outcome = await turn.runtime.execute("draw", {}, "abc")
+        self.assertIn("media_index=tool_result:abc:0", outcome["content"])
+        self.assertNotIn(image.data, outcome["content"])
+        ref = {"media_index": "tool_result:abc:0"}
+        resolved = await turn.runtime.tool_ctx.resolve_reply_attachments({"attach_pic": [ref]})
+        self.assertEqual(resolved.images, ["base64://" + image.data])
+        with self.assertRaises(ValueError):
+            await PlannerTurn(**settings).runtime.tool_ctx.resolve_reply_attachments({"attach_pic": [ref]})
+
+    def test_trace_host_stages_require_matching_session(self) -> None:
+        plugin = SimpleNamespace(data_dir=self.root)
+        store = PlannerTraceStore(self.root)
+        trace = store.begin_trace("A", "provider", "prompt", [], [])
+        for chat, stage in (("A", "request"), ("B", "wrong"), ("A", "sent")):
+            MaiBot._record_host_stage(plugin, trace["trace_id"], chat, stage, {})
+        stages = store.read_trace(trace["trace_id"])["host_stages"]
+        self.assertEqual([row["stage"] for row in stages], ["request", "sent"])
+
+    async def test_planner_history_pair_reset_and_image(self) -> None:
+        module = "maibot.src.maisaka.context."
+        self.enterContext(patch(module + "planner_history.get_instance_root", return_value=self.root))
+        history = [{"role": "user", "content": [
+            {"type": "text", "text": "[图片]"}, {"type": "text", "text": MESSAGE_ID_PREFIX + "m"},
+        ]}]
+        self.enterContext(patch("maibot.astrbot_compat.core.history_compressor.load_history", new=AsyncMock(return_value=history)))
+        self.enterContext(patch("maibot.src.chat.image_system.image_manager.ImageManager.get_cached_image_description", return_value="一只猫"))
+        exchange = [{"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "query"}}]},
+                    {"role": "tool", "tool_call_id": "x", "content": "结果"}]
+        planner_history("A", anchor="m", images=["digest"], paths=["2"])
+        with closing(sqlite3.connect(self.root / "planner_history.sqlite3")) as db, db:
+            db.execute("INSERT INTO planner_history(session,anchor,kind,payload) VALUES (?,?,?,?)",
+                       ("A", "m", "tools", json.dumps(exchange)))
+        targets = {}
+        messages, _, _ = await build_decision_context(None, "A", "system", "bot", 20, [], history_targets=targets)
+        self.assertEqual(targets["m"]["image_hashes"], ["digest"])
+        self.assertEqual(targets["m"]["image_paths"], ["2"])
+        self.assertNotIn("_maibot_message_id", str(messages))
+        self.assertIn("一只猫", str(messages))
+        self.assertNotIn("一只猫", str(history))
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "user"])
+        tools = {"m": exchange, "stale": exchange}
+        messages, _, _ = await build_decision_context(None, "A", "system", "bot", 20, [], 0, tool_history=tools)
+        self.assertEqual([m["role"] for m in messages][1:4], ["user", "assistant", "tool"])
+        self.assertEqual(tools, {"m": exchange})
+        self.assertFalse(planner_history("B", active=["m"]))
+        self.assertFalse(planner_history("A", active=[]))
+        self.assertFalse(planner_history("A", active=["m"]))
+        turn = PlannerTurn(plugin=None, session_id="A", user_id="u", tool_specs=[], passive_replyer=False)
+        with self.assertRaisesRegex(ValueError, "没有找到工具媒体"):
+            await resolve_context_image(turn, "tool_result:x:0")
+
+    async def test_tool_media_index_selects_exactly_one_image(self) -> None:
+        turn = PlannerTurn(plugin=None, session_id="A", user_id="u", tool_specs=[], passive_replyer=False)
+        key = "tool_result:x:1"
+        turn.tool_media[key] = "image"
+        self.assertEqual(await resolve_context_image(turn, key), "image")
+        for index in (1, -1, True, False, "0", 0.0, None):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                await turn.runtime.tool_ctx.resolve_reply_attachments({"attach_pic": {"media_index": key, "index": index}})
+        for source in ("", "  ", None, 7):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "msg_id 或 media_index"):
+                await resolve_context_image(turn, source)
+
+    async def test_fact_history_three_sources_no_future(self) -> None:
+        (self.root / "a-memorix").mkdir()
+        scope = SimpleNamespace(allowed=lambda chat, user: user != "blocked")
+        service = SimpleNamespace(plugin=SimpleNamespace(data_dir=self.root, memory_scope=scope))
+        first = PersonFactWritebackService(service)
+        for i in range(12):
+            uid = "blocked" if i == 8 else "other" if i == 9 else "user"
+            message = SessionMessage(message_id=str(i), message_info=MessageInfo(UserInfo(uid, "同名")))
+            first.evidence_window("A", str(i), message, f"我喜欢运动{i}")
+        writer = PersonFactWritebackService(service)
+        self.assertFalse(writer.evidence_window("B", "10"))
+        with patch.object(global_config.a_memorix.plugin, "enabled", True):
+            await writer.enqueue(session_id="A", group_id="group", reply_text="你常去哪里运动呢",
+                                 batch=[{"message_id": "10", "sender_id": "user", "_fact_text": "我喜欢运动10"}], reply_to="10")
+        evidence = writer._queue.get_nowait()[-1]
+        self.assertEqual([m.message_id for m in evidence.target_messages], ["10", "7", "6"])
+        self.assertEqual([m.message_id for m in evidence.context_messages], ["4", "5", "6", "7", "9", "10"])
+
+    async def test_tool_result_media_messages_constructed_and_appended(self) -> None:
+        import asyncio
+        from maibot.src.llm_models.payload_content.tool_option import ToolCall
+        from maibot.src.maisaka.context.messages import ToolResultMediaMessage
+        from maibot.src.maisaka.reasoning_engine import MaisakaReasoningEngine
+
+        image = SimpleNamespace(type="image", data="iVBORw0KGgo=", mimeType="image/png", name="chart.png")
+        tool = FunctionTool(
+            name="draw",
+            description="绘图",
+            parameters={},
+            handler=AsyncMock(return_value=SimpleNamespace(content=[image])),
+        )
+        context = MagicMock()
+        context.get_config.return_value = {}
+        image_manager = MagicMock()
+        image_manager.get_image_description = AsyncMock(return_value="柱状图")
+        plugin = SimpleNamespace(context=context, image_manager=image_manager)
+        turn = PlannerTurn(
+            plugin=plugin,
+            session_id="Mock:GroupMessage:A",
+            user_id="u",
+            event=SimpleNamespace(unified_msg_origin="Mock:GroupMessage:A"),
+            tool_specs=[{"name": "draw"}],
+            passive_replyer=False,
+            host_tools={"draw": tool},
+        )
+        outcome = await turn.runtime.execute("draw", {}, "call-1")
+        self.assertTrue(outcome["success"])
+        exec_result = turn.tool_execution_results["call-1"]
+        engine = MaisakaReasoningEngine(context=context, plugin=plugin)
+        tool_call = ToolCall(call_id="call-1", func_name="draw", args={})
+        contexts: list[dict] = []
+        media_messages = engine._append_tool_result_media_messages(turn, tool_call, exec_result, contexts)
+        self.assertEqual(len(media_messages), 1)
+        self.assertIsInstance(media_messages[0], ToolResultMediaMessage)
+        self.assertEqual(media_messages[0].tool_call_id, "call-1")
+        self.assertEqual(media_messages[0].message_id, "tool_result:call-1:0")
+        self.assertEqual(len(turn.tool_media_messages), 1)
+        self.assertEqual(len(contexts), 1)
+        self.assertIn('<tool_result_media msg_id="tool_result:call-1:0" />', contexts[0]["content"])
+        self.assertIn("[图片]", contexts[0]["content"])
+        history_content = engine._build_tool_result_history_content(tool_call, exec_result)
+        self.assertIn("<tool_result_media_list>", history_content)
+        self.assertIn('msg_id="tool_result:call-1:0"', history_content)
+        await asyncio.sleep(0)
+        image_manager.get_image_description.assert_awaited_once()
+        avail = engine._build_tool_availability_context(turn)
+        exec_ctx = engine._build_tool_execution_context(turn, "先画图")
+        self.assertTrue(avail.is_group_chat)
+        self.assertEqual(exec_ctx.reasoning, "先画图")
+

@@ -1,0 +1,8 @@
+# AstrBot 已自带 jieba，这里只列插件额外需要的包。
+faiss-cpu>=1.11.0
+numpy>=2.2.6
+pypinyin>=0.50
+# 与上游 requirements.txt 同档位：表达与黑话学习解析模型 JSON 时启用修复，
+# 尾逗号、单引号、缺右括号、中文引号当定界符这些交给它修，裸 json.loads 只能整份丢弃。
+json-repair>=0.60.1,<0.61
+scipy>=1.7.0

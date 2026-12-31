@@ -1,0 +1,1 @@
+"""宿主原语：`src/` 从这里取 astrbot 提供的能力，不直接 import astrbot。"""

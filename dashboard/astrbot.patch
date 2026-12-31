@@ -1,0 +1,654 @@
+--- a/components/layout/Sidebar.tsx
++++ b/components/layout/Sidebar.tsx
+@@ -1,5 +1,3 @@
+-import { SidebarUpdateButton } from './SidebarUpdateButton'
+-import { ChevronRight, ChevronsUpDown, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+-import { useQuery } from '@tanstack/react-query'
+-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
++import { ChevronRight, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
++import { useCallback, useEffect, useRef, useState } from 'react'
+ import { createPortal } from 'react-dom'
+@@ -7,12 +5,5 @@
+
+-import { BackgroundLayer } from '@/components/background-layer'
+-import { Button } from '@/components/ui/button'
+ import { ScrollArea } from '@/components/ui/scroll-area'
+ import { useTheme } from '@/components/use-theme'
+-import { useBackground } from '@/hooks/use-background'
+-import { BotSwitcher } from '@/host/BotSwitcher'
+-import { useBotAvailable } from '@/host/state'
+ import { cn } from '@/lib/utils'
+-import { promptCatalogQueryOptions } from '@/lib/prompt-query'
+-import { queryClient } from '@/lib/query'
+
+@@ -20,3 +11,2 @@
+ import { NavItem } from './NavItem'
+-import { useMenuSections } from './use-menu-sections'
+ import type { MenuSection } from './types'
+@@ -24,3 +14,5 @@
+ interface SidebarProps {
+-  menuSections?: MenuSection[]
++  menuSections: MenuSection[]
++  activePath: string
++  onNavigate: (path: string) => void
+   sidebarOpen: boolean
+@@ -37,3 +29,5 @@
+ export function Sidebar({
+-  menuSections: suppliedMenuSections,
++  menuSections,
++  activePath,
++  onNavigate,
+   sidebarOpen,
+@@ -46,3 +40,2 @@
+   const { t, i18n } = useTranslation()
+-  const botAvailable = useBotAvailable()
+   const { themeConfig } = useTheme()
+@@ -51,20 +44,2 @@
+   const isModernStyle = themeConfig.dashboardStyle === 'modern'
+-  const { config: sidebarBg, inheritedFrom } = useBackground('sidebar')
+-  const inheritsPageBackground = inheritedFrom === 'page'
+-  const builtInMenuSections = useMenuSections()
+-  const menuSections = useMemo(
+-    () => (suppliedMenuSections ?? builtInMenuSections)
+-      .map((section) => ({ ...section, items: section.items.filter((item) => item.path !== '/') }))
+-      .filter((section) => section.items.length > 0),
+-    [suppliedMenuSections, builtInMenuSections]
+-  )
+-  const { data: promptCatalog } = useQuery({
+-    ...promptCatalogQueryOptions,
+-    enabled: botAvailable && menuSections.some((section) => section.items.some((item) => item.path === '/config/prompts')),
+-    refetchOnWindowFocus: true,
+-    refetchInterval: 60_000,
+-  }, queryClient)
+-  const hasPromptWarnings = Object.values(promptCatalog?.files ?? {}).some((files) =>
+-    files.some((file) => file.validation?.valid === false)
+-  )
+   const [hoverExpanded, setHoverExpanded] = useState(false)
+@@ -210,3 +185,3 @@
+         !isMillennium && 'lg:[contain:layout_style]',
+-        inheritsPageBackground ? 'bg-transparent' : 'bg-card',
++        'bg-card',
+         // 桌面端始终保持完整内容宽度，仅用裁剪展示折叠状态，避免悬浮时反复触发布局计算。
+@@ -219,3 +194,2 @@
+     >
+-      {!inheritsPageBackground && <BackgroundLayer config={sidebarBg} layerId="sidebar" />}
+
+@@ -231,3 +205,3 @@
+       <div className="relative z-10">
+-        <LogoArea sidebarOpen={sidebarRevealed} onMobileMenuClose={onMobileMenuClose} />
++        <LogoArea sidebarOpen={sidebarRevealed} onMobileMenuClose={() => onNavigate('/config/bot')} />
+         {!isMillennium && !sidebarOpen && effectiveHoverExpanded && (
+@@ -354,3 +328,4 @@
+                       item={item}
+-                      promptWarning={item.path === '/config/prompts' && hasPromptWarnings}
++                      isActive={item.path === activePath}
++                      onNavigate={onNavigate}
+                       sidebarOpen={sidebarRevealed}
+@@ -385,10 +360,2 @@
+       </ScrollArea>
+-      <div className="flex shrink-0 flex-col items-start gap-2 border-t p-3">
+-        <BotSwitcher>
+-          <Button type="button" variant="outline" size="icon-sm">
+-            <ChevronsUpDown aria-hidden="true" />
+-          </Button>
+-        </BotSwitcher>
+-        <SidebarUpdateButton collapsed={!sidebarRevealed} />
+-      </div>
+     </aside>
+--- a/components/layout/NavItem.tsx
++++ b/components/layout/NavItem.tsx
+@@ -1,2 +1 @@
+-import { Link, useMatchRoute } from '@tanstack/react-router'
+ import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+@@ -12,3 +11,2 @@
+
+-const MotionLink = motion.create(Link)
+
+@@ -31,2 +29,4 @@
+   item: MenuItem
++  isActive: boolean
++  onNavigate: (path: string) => void
+   sidebarOpen: boolean
+@@ -42,2 +42,4 @@
+   item,
++  isActive,
++  onNavigate,
+   sidebarOpen,
+@@ -51,4 +53,2 @@
+   const { t } = useTranslation()
+-  const matchRoute = useMatchRoute()
+-  const isActive = item.external ? false : matchRoute({ to: item.path })
+   const Icon = item.icon
+@@ -200,4 +200,5 @@
+       onMobileMenuClose()
++      onNavigate(item.path)
+     },
+-    onKeyDown: (event: KeyboardEvent<HTMLAnchorElement>) => {
++    onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
+       if (event.key === 'Escape') closeFlyout()
+@@ -231,20 +232,12 @@
+       }
+-      return item.external ? (
+-        <motion.a href={item.path} target="_blank" rel="noopener noreferrer" {...linkProps} {...animationProps}>
++      return (
++        <motion.button type="button" {...linkProps} {...animationProps}>
+           {menuItemContent(true)}
+-        </motion.a>
+-      ) : (
+-        <MotionLink to={item.path} {...linkProps} {...animationProps}>
+-          {menuItemContent(true)}
+-        </MotionLink>
++        </motion.button>
+       )
+     }
+-    return item.external ? (
+-      <a href={item.path} target="_blank" rel="noopener noreferrer" {...linkProps}>
++    return (
++      <button type="button" {...linkProps}>
+         {menuItemContent(expanded)}
+-      </a>
+-    ) : (
+-      <Link to={item.path} {...linkProps}>
+-        {menuItemContent(expanded)}
+-      </Link>
++      </button>
+     )
+--- a/components/layout/LogoArea.tsx
++++ b/components/layout/LogoArea.tsx
+@@ -1,2 +1 @@
+-import { Link } from '@tanstack/react-router'
+ import { useTranslation } from 'react-i18next'
+@@ -43,5 +42,4 @@
+         >
+-          <Link
+-            to="/"
+-            activeOptions={{ exact: true }}
++          <button
++            type="button"
+             aria-label={homeLabel}
+@@ -53,3 +51,3 @@
+             {isModernStyle ? 'MaiBot' : 'MAIBOT'}
+-          </Link>
++          </button>
+           {sidebarOpen && (
+@@ -67,5 +65,4 @@
+       {!sidebarOpen && (
+-        <Link
+-          to="/"
+-          activeOptions={{ exact: true }}
++        <button
++          type="button"
+           aria-label={homeLabel}
+@@ -78,3 +75,3 @@
+           <SpectrumBands />
+-        </Link>
++        </button>
+       )}
+--- a/components/layout/MobilePageHeader.tsx
++++ b/components/layout/MobilePageHeader.tsx
+@@ -1,2 +1 @@
+-import { Link } from '@tanstack/react-router'
+ import { ChevronLeft } from 'lucide-react'
+@@ -43,4 +42,4 @@
+         <div className="flex items-center justify-between gap-3">
+-          <Link
+-            to={back.to}
++          <a
++            href={back.to}
+             aria-label={back.label}
+@@ -53,3 +52,3 @@
+             <ChevronLeft className="h-[22px] w-[22px]" strokeWidth={1.7} aria-hidden="true" />
+-          </Link>
++          </a>
+           {backTrailing}
+--- a/components/dynamic-form/DynamicField.tsx
++++ b/components/dynamic-form/DynamicField.tsx
+@@ -6,3 +6,2 @@
+ import { Input } from "@/components/ui/input"
+-import { DraftNumberInput } from "@/components/ui/draft-number-input"
+ import { KeyValueEditor } from "@/components/ui/key-value-editor"
+@@ -73,4 +72,2 @@
+ 
+-const formatNumericValue = (value: number) => String(value)
+-
+ function PrimitiveArrayEditor({
+@@ -112,2 +109,3 @@
+     <Textarea
++      aria-label={resolveFieldLabel(schema)}
+       value={draftValue}
+@@ -283,11 +281,17 @@
+ 
+-  const numericValue = parseNumericValue(value, schema.default)
+-  const [sliderDraftValue, setSliderDraftValue] = React.useState(() => formatNumericValue(numericValue))
+-  const sliderInputFocusedRef = React.useRef(false)
+-
+-  React.useEffect(() => {
+-    if (!sliderInputFocusedRef.current) {
+-      setSliderDraftValue(formatNumericValue(numericValue))
+-    }
+-  }, [numericValue])
++  const [sliderPreview, setSliderPreview] = React.useState<number | null>(null)
++  const dragValue = React.useRef<number | null>(null)
++  const clearDrag = () => {
++    dragValue.current = null
++    setSliderPreview(null)
++  }
++  const numberInputProps = {
++    type: 'number',
++    required: true,
++    'aria-invalid': typeof value === 'string',
++    value: sliderPreview ?? (value as number | string),
++    onChange: ({ currentTarget }: React.ChangeEvent<HTMLInputElement>) => {
++      onChange(currentTarget.validity.valid ? currentTarget.valueAsNumber : currentTarget.value)
++    },
++  }
+ 
+@@ -372,2 +376,5 @@
+         )
++      )}
++      {isNumericField && numberInputProps['aria-invalid'] && (
++        <span className="text-destructive text-xs" role="alert">请输入有效数字</span>
+       )}
+@@ -502,2 +509,3 @@
+         <Switch
++          aria-label={fieldLabel}
+           className="shrink-0 justify-self-end"
+@@ -515,3 +523,2 @@
+   const renderSlider = () => {
+-    const numValue = numericValue
+     const min = schema.minValue ?? 0
+@@ -520,30 +527,3 @@
+ 
+-    const commitSliderDraftValue = (nextDraftValue: string) => {
+-      setSliderDraftValue(nextDraftValue)
+-
+-      if (!nextDraftValue.trim()) {
+-        return
+-      }
+-
+-      const parsedValue = Number(nextDraftValue)
+-      if (!Number.isFinite(parsedValue)) {
+-        return
+-      }
+-
+-      onChange(normalizeNumericValue(parsedValue, min, max))
+-    }
+-
+-    const canonicalizeSliderDraftValue = () => {
+-      sliderInputFocusedRef.current = false
+-
+-      const parsedValue = Number(sliderDraftValue)
+-      if (!Number.isFinite(parsedValue)) {
+-        setSliderDraftValue(formatNumericValue(numValue))
+-        return
+-      }
+-
+-      const nextValue = normalizeNumericValue(parsedValue, min, max)
+-      onChange(nextValue)
+-      setSliderDraftValue(formatNumericValue(nextValue))
+-    }
++    const numValue = normalizeNumericValue(parseNumericValue(value, schema.default), min, max)
+ 
+@@ -553,4 +533,20 @@
+           <Slider
++            aria-label={fieldLabel}
+-            value={[numValue]}
+-            onValueChange={(values) => onChange(values[0])}
++            value={[sliderPreview ?? numValue]}
++            onPointerDownCapture={() => { dragValue.current = numValue }}
++            onValueChange={([next]) => {
++              if (dragValue.current === null) {
++                onChange(next)
++                return
++              }
++              dragValue.current = next
++              setSliderPreview(next)
++            }}
++            onPointerUp={() => {
++              const next = dragValue.current
++              clearDrag()
++              if (next !== null && next !== numValue) onChange(next)
++            }}
++            onPointerCancel={clearDrag}
++            onLostPointerCapture={clearDrag}
+             min={min}
+@@ -563,9 +559,3 @@
+             aria-label={`${fieldLabel} 数值`}
+-            type="number"
+-            value={sliderDraftValue}
+-            onBlur={canonicalizeSliderDraftValue}
+-            onChange={(event) => commitSliderDraftValue(event.target.value)}
+-            onFocus={() => {
+-              sliderInputFocusedRef.current = true
+-            }}
++            {...numberInputProps}
+             min={min}
+@@ -589,8 +579,6 @@
+     return (
+-      <DraftNumberInput
++      <Input
++        {...numberInputProps}
++        aria-label={fieldLabel}
+         className={inlineRightInputClassName}
+-        value={value}
+-        defaultValue={schema.default}
+-        integer={schema.type === 'integer'}
+-        onValueChange={(nextValue) => onChange(nextValue)}
+         min={min}
+@@ -617,2 +605,3 @@
+         type={type}
++        aria-label={fieldLabel}
+         value={strValue}
+@@ -696,2 +685,3 @@
+       <Textarea
++        aria-label={fieldLabel}
+         value={strValue}
+@@ -723,2 +713,3 @@
+         <SelectTrigger
++          aria-label={fieldLabel}
+           className={inlineRightInputClassName}
+--- a/components/ui/toaster.tsx
++++ b/components/ui/toaster.tsx
+@@ -41,3 +41,3 @@
+       })}
+-      <ToastViewport />
++      <ToastViewport className="top-auto bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 lg:bottom-0" />
+     </ToastProvider>
+--- a/routes/resource/emoji/EmojiList.tsx
++++ b/routes/resource/emoji/EmojiList.tsx
+@@ -7,4 +7,2 @@
+ import { Checkbox } from '@/components/ui/checkbox'
+-import { EmojiThumbnail } from '@/components/emoji-thumbnail'
+-import { getEmojiThumbnailUrl } from '@/lib/emoji-api'
+ import type { Emoji } from '@/types/emoji'
+@@ -15,3 +13,3 @@
+   unknown: '待审核 · 未识别',
+-  discarded: '已禁用',
++  discarded: '未注册',
+ }
+@@ -29,4 +27,3 @@
+   onDelete: (emoji: Emoji) => void
+-  /** 预览可传入本地示例图片；正式页面使用真实缩略图。 */
+-  renderThumbnail?: (emoji: Emoji) => ReactNode
++  renderThumbnail: (emoji: Emoji) => ReactNode
+ }
+@@ -71,10 +68,3 @@
+             >
+-              {renderThumbnail ? (
+-                renderThumbnail(emoji)
+-              ) : (
+-                <EmojiThumbnail
+-                  src={getEmojiThumbnailUrl(emoji.id)}
+-                  alt={emoji.description || '表情包'}
+-                />
+-              )}
++              {renderThumbnail(emoji)}
+             </button>
+@@ -132,3 +122,3 @@
+                 )}
+-                {emoji.status !== 'discarded' && (
++                {emoji.status === 'adopted' && (
+                   <Button
+@@ -136,4 +126,4 @@
+                     size="icon-xs"
+-                    title="封禁"
+-                    aria-label="封禁"
++                    title="取消注册"
++                    aria-label="取消注册"
+                     onClick={() => onBan(emoji)}
+--- a/routes/resource/emoji/MobileEmojiGrid.tsx
++++ b/routes/resource/emoji/MobileEmojiGrid.tsx
+@@ -4,5 +4,3 @@
+
+-import { EmojiThumbnail } from '@/components/emoji-thumbnail'
+ import { MOBILE_GLASS_CLASS } from '@/components/layout/mobile-glass'
+-import { getEmojiThumbnailUrl } from '@/lib/emoji-api'
+ import { cn } from '@/lib/utils'
+@@ -19,2 +17,3 @@
+   pageSize: number
++  renderThumbnail: (emoji: Emoji) => React.ReactNode
+   selecting: boolean
+@@ -37,2 +36,3 @@
+   pageSize,
++  renderThumbnail,
+   selecting,
+@@ -114,6 +114,6 @@
+             >
+-              <EmojiThumbnail src={getEmojiThumbnailUrl(emoji.id)} alt="" />
++              {renderThumbnail(emoji)}
+               {emoji.status !== 'adopted' && (
+                 <span className="absolute bottom-1.5 left-1.5 rounded-[5px] bg-black/55 px-1.5 py-px text-[11px] text-white">
+-                  {emoji.status === 'discarded' ? '已禁用' : '待审核'}
++                  未注册
+                 </span>
+--- a/routes/resource/emoji/EmojiBrowser.tsx
++++ b/routes/resource/emoji/EmojiBrowser.tsx
+@@ -1,4 +1,3 @@
+-import type { LearningBrowserTabs } from '../learning'
+ import type { ComponentProps, ReactNode } from 'react'
+-import { ArrowUpDown, MoreHorizontal, Plus } from 'lucide-react'
++import { ArrowUpDown, MoreHorizontal } from 'lucide-react'
+
+@@ -33,3 +32,3 @@
+ export interface EmojiFilters {
+-  status: EmojiStatus | 'all'
++  status: EmojiStatus | 'all' | 'missing'
+   format: string
+@@ -41,3 +40,3 @@
+-  browserTabs?: LearningBrowserTabs
++  browserTabs?: (summary: ReactNode) => ReactNode
+-  stats: EmojiStats | null
++  stats: (EmojiStats & { missing: number; capacity: number }) | null
+   filters: EmojiFilters
+@@ -54,3 +53,2 @@
+   onPageSizeChange: (size: number) => void
+-  onUpload: () => void
+   onOpenCache: () => void
+@@ -77,3 +75,2 @@
+   onPageSizeChange,
+-  onUpload,
+   onOpenCache,
+@@ -86,20 +83,4 @@
+     { value: 'adopted' as const, label: '已注册', count: stats?.adopted, color: 'bg-green-500' },
+-    {
+-      value: 'known' as const,
+-      label: '待审核 · 已识别',
+-      count: stats?.known,
+-      color: 'bg-orange-400',
+-    },
+-    {
+-      value: 'unknown' as const,
+-      label: '待审核 · 未识别',
+-      count: stats?.unknown,
+-      color: 'bg-amber-400',
+-    },
+-    {
+-      value: 'discarded' as const,
+-      label: '已禁用',
+-      count: stats?.discarded,
+-      color: 'bg-muted-foreground',
+-    },
++    { value: 'discarded' as const, label: '未注册', count: stats?.discarded, color: 'bg-muted-foreground' },
++    { value: 'missing' as const, label: '文件缺失', count: stats?.missing, color: 'bg-orange-400' },
+     { value: 'all' as const, label: '全部', count: stats?.total, color: 'bg-muted-foreground' },
+@@ -111,2 +92,3 @@
+           { label: '总数量', value: stats?.total.toLocaleString() ?? '—' },
++          { label: '已注册', value: stats && `${stats.adopted} / ${stats.capacity}` },
+           {
+@@ -197,3 +179,2 @@
+                   <SelectContent>
+-                    <SelectItem value="register_time">注册时间</SelectItem>
+                     <SelectItem value="record_time">记录时间</SelectItem>
+@@ -222,3 +203,3 @@
+             onSearchChange={onSearchChange}
+-            placeholder="搜索标签、描述或哈希..."
++            placeholder="搜索标签、文件名或哈希..."
+             actions={
+@@ -244,6 +225,2 @@
+                 </div>
+-                <Button size="sm" onClick={onUpload}>
+-                  <Plus />
+-                  上传
+-                </Button>
+                 <DropdownMenu>
+--- a/routes/resource/expression/ExpressionList.tsx
++++ b/routes/resource/expression/ExpressionList.tsx
+@@ -1,2 +1,2 @@
+-import { Edit, ListFilter, Star, Trash2 } from 'lucide-react'
++import { Info, ListFilter, Star, Trash2 } from 'lucide-react'
+ import { useState, type ReactNode } from 'react'
+@@ -43,3 +43,3 @@
+   toolbar,
+-  onEdit,
++  onDetail,
+   onDelete,
+@@ -63,3 +63,3 @@
+   toolbar?: ReactNode
+-  onEdit: (expression: Expression) => void
++  onDetail: (expression: Expression) => void
+   onDelete: (expression: Expression) => void
+@@ -247,7 +247,7 @@
+                         className="text-muted-foreground/50 hover:text-foreground focus-visible:text-foreground"
+-                        onClick={() => onEdit(expression)}
+-                        title="编辑"
+-                        aria-label="编辑"
++                        onClick={() => onDetail(expression)}
++                        title="查看详情"
++                        aria-label="查看详情"
+                       >
+-                        <Edit className="h-4 w-4" />
++                        <Info className="h-4 w-4" />
+                       </Button>
+@@ -350,8 +350,8 @@
+                   size="icon"
+-                  onClick={() => onEdit(expression)}
++                  onClick={() => onDetail(expression)}
+                   className="h-9 w-full justify-center"
+-                  title="编辑"
+-                  aria-label="编辑"
+-                >
+-                  <Edit className="h-3 w-3" />
++                  title="查看详情"
++                  aria-label="查看详情"
++                >
++                  <Info className="h-3 w-3" />
+                 </Button>
+--- a/routes/resource/jargon/JargonList.tsx
++++ b/routes/resource/jargon/JargonList.tsx
+@@ -45,3 +45,5 @@
+     <>
+-      {jargon.is_jargon ? (
++      {jargon.is_jargon === null ? (
++        <Badge variant="secondary">未判定</Badge>
++      ) : jargon.is_jargon && !jargon.is_legacy_empty_meaning ? (
+         <Badge variant="default" className="bg-green-600 hover:bg-green-700">
+--- a/components/dynamic-form/DynamicField.tsx
++++ b/components/dynamic-form/DynamicField.tsx
+@@ -797,6 +797,9 @@
+           description={fieldDescription}
+           value={typeof value === 'string' ? value : ((schema.default as string) ?? '')}
+           onChange={(nextValue) => onChange(nextValue)}
++          onOpen={fieldPath
++            ? () => window.dispatchEvent(new CustomEvent('astrbot:open-config-text', { detail: { fieldPath } }))
++            : undefined}
+         />
+       </div>
+     )
+
+--- a/components/dynamic-form/MobileTextSheetField.tsx
++++ b/components/dynamic-form/MobileTextSheetField.tsx
+@@ -11,18 +11,20 @@
+   description?: string
+   value: string
+   onChange: (value: string) => void
++  onOpen?: () => void
+ }
+ 
+ /**
+  * 手机上的长文本字段：列表行只显示前两行内容，点按后从底部弹层里编辑，
+  * 「完成」才写回配置，「取消」放弃本次修改。
+  */
+-export function MobileTextSheetField({ label, description, value, onChange }: MobileTextSheetFieldProps) {
++export function MobileTextSheetField({ label, description, value, onChange, onOpen }: MobileTextSheetFieldProps) {
+   const { t } = useTranslation()
+   const [open, setOpen] = React.useState(false)
+   const [draft, setDraft] = React.useState(value)
+ 
+   const openSheet = () => {
++    if (onOpen) return onOpen()
+     setDraft(value)
+     setOpen(true)
+   }
+
+--- a/components/dynamic-form/DynamicField.tsx
++++ b/components/dynamic-form/DynamicField.tsx
+@@ -380,5 +380,5 @@
+       )}
+       {inlineDescription && (
+-        <span className="text-[13px] leading-6 text-muted-foreground whitespace-pre-line">
++        <span data-field-description="true" className="basis-full text-[13px] leading-5 text-muted-foreground whitespace-pre-line [overflow-wrap:anywhere]">
+           {inlineDescription}
+         </span>
+@@ -509,4 +509,5 @@
+         <Switch
+           aria-label={fieldLabel}
++          aria-description={fieldDescription}
+           className="shrink-0 justify-self-end"
+           checked={checked}
+
+--- a/components/dynamic-form/MobileTextSheetField.tsx
++++ b/components/dynamic-form/MobileTextSheetField.tsx
+@@ -45,4 +45,5 @@
+         <span className="flex min-w-0 flex-1 flex-col gap-1">
+           <span className="text-[15px] leading-6 font-medium">{label}</span>
++          {description && <span className="text-[13px] leading-5 text-muted-foreground [overflow-wrap:anywhere]">{description}</span>}
+           <span className="text-muted-foreground line-clamp-2 text-sm leading-[1.45] whitespace-pre-line">
+             {value || t('dynamicForm.mobileTextEmpty')}
+
+--- a/routes/config/bot/ChatSettings.tsx
++++ b/routes/config/bot/ChatSettings.tsx
+@@ -130,4 +130,5 @@
+                       {titleSwitch && renderField(titleSwitch)}
+                     </h3>
++                    {titleSwitch && <p className="text-[13px] leading-5 text-muted-foreground">{titleSwitch.field.description}</p>}
+                     {groupEntries.map(renderRow)}
+                   </section>
+
+--- a/routes/config/bot/CapabilitySettings.tsx
++++ b/routes/config/bot/CapabilitySettings.tsx
+@@ -176,4 +176,5 @@
+               {titleSwitch && renderField(group.section, group.path, { ...titleSwitch, advanced: false, 'x-row': undefined })}
+             </h3>
++            {titleSwitch && <p className="text-[13px] leading-5 text-muted-foreground">{titleSwitch.description}</p>}
+             <div data-visual-rows-off={switchedOff ? 'true' : undefined}>
+               {group.rows.flatMap((row) => {
+
+--- a/styles/chat-settings.css
++++ b/styles/chat-settings.css
+@@ -100,2 +100,20 @@
++/* 双列行的说明横跨名称和控件，避免长文本挤在名称列里。 */
++@media (min-width: 601px) {
++  [data-chat-settings-row] :is(
++    [data-dynamic-field-widget='input'],
++    [data-dynamic-field-widget='select'],
++    [data-dynamic-field-widget='slider'],
++    [data-dynamic-field-widget='discrete-slider']
++  ) > :first-child:has([data-field-description]) {
++    display: contents;
++  }
++
++  [data-chat-settings-row] [data-field-description] {
++    grid-column: 1 / -1;
++    grid-row: 2;
++    margin-top: 0.375rem;
++  }
++}
++
+ /* 学习页的表达选择用同一套名称列和档位滑杆。 */
+ [data-dynamic-field='expression.use_vector_expression'] {
+@@ -164,4 +182,5 @@
+   [data-chat-settings-row] :is(
+     [data-dynamic-field-widget='input'],
++    [data-dynamic-field-widget='select'],
+     [data-dynamic-field-widget='slider'],
+     [data-dynamic-field-widget='discrete-slider']

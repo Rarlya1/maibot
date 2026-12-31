@@ -1,0 +1,142 @@
+"""消息过滤与关键词反应。
+
+对应 MaiBot 的两段配置：
+
+- `[message_receive]` 的 `ban_words` / `ban_msgs_regex`：命中即丢弃消息；
+- `[[keyword_reaction]]` 的 `keyword_rules` / `regex_rules`：命中后给回复追加
+  一段反应提示，作为生成回复的指令。
+
+两者规则形态相同，区别只在命中后的动作，因此放在同一模块。上游同一路径
+（`src/common/utils/utils_message.py`）是 `MessageUtils`，还包含消息与数据库
+互转、正文渲染等插件用不到的部分；这里只保留过滤与反应两段判定。正则非法时记
+warning 并跳过该条：MaiBot 会让启动失败，但插件不应因为一条配置写错就整个
+加载不起来，而静默忽略又会让人以为配置生效了。
+"""
+
+import re
+
+from ..logger import get_logger
+
+logger = get_logger("common_utils_message")
+
+_SEPARATORS = ("|", "｜")
+
+
+def _lines(raw) -> list[str]:
+    """把 list 或换行分隔的文本统一成非空行列表。"""
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return [line.strip() for line in str(raw or "").splitlines() if line.strip()]
+
+
+def _split_rule(line: str) -> tuple[str, str]:
+    """把一行规则拆成「匹配部分 | 动作部分」。
+
+    缺分隔符的行整行视为匹配部分：关键词规则缺 reaction 时不应悄悄生效，
+    由调用方判定为空动作后丢弃。
+    """
+    for separator in _SEPARATORS:
+        if separator in line:
+            head, tail = line.split(separator, 1)
+            return head.strip(), tail.strip()
+    return line.strip(), ""
+
+
+def _compile(pattern: str, source: str) -> re.Pattern | None:
+    try:
+        return re.compile(pattern)
+    except re.error as e:
+        logger.warning(f"[MaiBot] 忽略非法正则（{source}）: {pattern} —— {e}")
+        return None
+
+
+class MessageFilter:
+    """消息丢弃与关键词反应。
+
+    配置在 `reload_settings()` 时整体重建，因此这里不做增量更新。
+    """
+
+    def __init__(self, config: dict):
+        self.config = config
+        self._ban_regex: list[re.Pattern] = []
+        self._keyword_rules: list[tuple[list[str], str]] = []
+        self._regex_rules: list[tuple[re.Pattern, str]] = []
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        for pattern in _lines(self.config.get("features_ban_msgs_regex")):
+            compiled = _compile(pattern, "ban_msgs_regex")
+            if compiled is not None:
+                self._ban_regex.append(compiled)
+
+        self._keyword_rules = []
+        for line in _lines(self.config.get("features_keyword_rules")):
+            head, reaction = _split_rule(line)
+            keywords = [word.strip() for word in head.replace("，", ",").split(",")]
+            keywords = [word for word in keywords if word]
+            if not keywords or not reaction:
+                continue
+            self._keyword_rules.append((keywords, reaction))
+
+        self._regex_rules = []
+        for line in _lines(self.config.get("features_regex_rules")):
+            head, reaction = _split_rule(line)
+            if not head or not reaction:
+                continue
+            compiled = _compile(head, "regex_rules")
+            if compiled is not None:
+                self._regex_rules.append((compiled, reaction))
+
+    # ========== 丢弃 ==========
+
+    def drop_reason(self, text: str) -> str:
+        """命中丢弃规则时返回原因，否则返回空串。
+
+        原因只用于日志：被丢弃的消息不会进入批次，也不会落库，排查时只能靠
+        这一行说明「为什么这条消息没有任何反应」。
+        """
+        text = (text or "").strip()
+        if not text:
+            return ""
+        for word in _lines(self.config.get("features_ban_words")):
+            if word in text:
+                return f"命中屏蔽词「{word}」"
+        for pattern in self._ban_regex:
+            if pattern.search(text):
+                return f"命中屏蔽正则「{pattern.pattern}」"
+        return ""
+
+    # ========== 关键词反应 ==========
+
+    def reaction(self, text: str) -> str:
+        """返回命中规则拼成的反应提示段；未命中返回空串。
+
+        输出与上游 `build_reaction_prompt()` 一致：同一段标题 + 逐条 `- 反应`，
+        让模型清楚这是「本次回复的额外要求」而不是聊天内容。正则规则命中时把
+        反应提示里的 `[分组名]` 替换成对应捕获组，与上游
+        `_replace_capture_groups()` 同义。
+        """
+        text = text or ""
+        if not text:
+            return ""
+        hits: list[str] = []
+        for keywords, reaction in self._keyword_rules:
+            if any(word in text for word in keywords) and reaction not in hits:
+                hits.append(reaction)
+        for pattern, reaction in self._regex_rules:
+            match = pattern.search(text)
+            if match is None:
+                continue
+            rendered = reaction
+            for group_name, group_value in match.groupdict().items():
+                rendered = rendered.replace(f"[{group_name}]", group_value or "")
+            if rendered not in hits:
+                hits.append(rendered)
+        if not hits:
+            return ""
+        lines = "\n".join(f"- {hit}" for hit in hits)
+        return (
+            "【关键词反应】\n"
+            "最新消息命中了预设反应规则，请在回复时优先参考以下要求：\n"
+            f"{lines}"
+        )
