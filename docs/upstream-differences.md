@@ -42,7 +42,7 @@
 | P11 | 学习 Hook | `src/common/feature_hooks.py` | 学习与表情扩展使用实例内异步回调，不加载上游插件运行时。`expression.learn.after_extract` 在来源过滤前接收含 `source_id` 的 `items`，超额批次传空列表；`expression.learn.before_upsert` 在逐条 AI 审核前接收 `item`，返回 False 跳过该条审核和写入。 | 否 |
 | P12 | 学习素材 | `src/chat/message_receive/bot.py`、`src/learners/` | 宿主收发时按会话攒批，不等待历史裁切。表达学习保留已发送的顶层文字作 SELF 语境；黑话在入队前排除自身发言、通知和黑话参考，按有效用户素材触发。学习请求与来源校验只使用原消息顶层文字。 | 否 |
 | P13 | 表达审核 | `src/storage/store.py` | 最近 2000 条 AI 自检与人工恢复事件存于 `expression_reviews`。复用上游列表/快速审核和日志恢复组件，恢复按原会话、情境与风格定位。 | 否 |
-| P14 | 表达精细档 | `src/learners/expression_learner.py` | 按候选文本缓存向量，粗排后由学习模型从当前会话的候选编号中选择，不生成正文。重载插件设置时重建学习器 | `features_expression_use_vector_expression`，默认关闭 |
+| P14 | 表达精细档 | `src/learners/expression_learner.py`、`src/chat/replyer/expression_vector_index.py` | 采用上游余弦 K-means、单条与簇加权打分和 MMR。按会话、模型和维度缓存可用表达的内存索引，不使用上游跨会话持久化索引；候选变化时复用未变的向量并重聚类，重载插件设置时清空。 | `features_expression_use_vector_expression`，默认关闭 |
 | P15 | 表情标签与索引 | `src/emoji_system/semantic_match.py`、`emoji_manager.py`、`src/storage/store.py` | 新识别的表情沿用上游 `EmojiTags`：去空白、去重，每组最多 5 项，内容标签至少 1 项。上游单独使用 `emoji_semantic_index.sqlite3`，插件把标签和向量分别放在功能库的 `emojis`、`emoji_vectors`。`_index_emoji()` 和 `backfill_emoji_index()` 为已注册的无标签记录补打标签，按维度补算向量，模型或标签改变时丢弃在途旧向量。同一表情在索引期间多次编辑时，当前任务按最新标签再补算一次，不必等待定时维护。满额替换读取 `prompt_emoji_replace_prompt` | 不单设存储开关 |
 | P16 | 表情状态 | `src/storage/store.py` | 独立维护表保存 vlm_processed、is_banned，禁用时同时取消注册。满额时在同一事务内注销旧表情并注册新表情。正常登记无需替换模型。维护循环扫描插件 `emojis/`，每轮至多尝试注册一个新候选，缓存清理独立运行。 | `features_emoji_cache_check_hours` 默认 6 小时 |
 | P17 | 表情 Hook | `src/emoji_system/emoji_manager.py` | 开放缓存前、描述后、注册前的本地取消点。 | 否 |

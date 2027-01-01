@@ -1528,6 +1528,31 @@ class FollowupTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_fine_expression_pool_only_embeds_eligible_candidates(self) -> None:
+        for i in range(11):
+            self.plugin.feature_store.upsert_expression(CHAT, "跟风", f"回声{i}", checked=i < 10, modified_by="user")
+        self.plugin.feature_store.upsert_expression("other", "跟风", "别群", checked=True, modified_by="user")
+        provider = MagicMock(provider_config={"embedding_model": "test"})
+        provider.get_dim.return_value = 2
+        provider.get_embeddings = AsyncMock(side_effect=lambda texts: [[1., 0.] for _ in texts])
+        self.plugin.context.get_all_embedding_providers.return_value = [provider]
+        model = AsyncMock(return_value='{"selected_ids":[1,2,3,11,12]}')
+        self.enterContext(patch.object(self.plugin.expression_learner, "provider", model))
+        self.enterContext(patch.multiple(global_config.expression, expression_checked_only=True,
+                                         expression_vector_candidate_pool_size=10, inject_count=2))
+        with patch.object(global_config.expression, "use_vector_expression", False):
+            self.assertEqual(len(await self.plugin._pick_expressions(CHAT, "接梗")), 2)
+            provider.get_embeddings.assert_not_awaited()
+            model.assert_not_awaited()
+        with patch.object(global_config.expression, "use_vector_expression", True):
+            selected = await self.plugin._pick_expressions(CHAT, "接梗")
+        self.assertEqual([item["id"] for item in selected], [1, 2])
+        self.assertEqual(provider.get_embeddings.await_count, 2)
+        self.assertCountEqual(provider.get_embeddings.await_args_list[0].args[0], [
+            f"情景：跟风\n风格：回声{i}" for i in range(10)
+        ])
+        model.assert_awaited_once()
+
     async def test_reply_tool_results_share_a_bounded_temporary_block(self) -> None:
         decision = {REASON: "核对时间", "reply_tool_results": [(f"工具{i}", f"结果{i}：" + "文" * 8000) for i in range(4)]}
         target = {"message_id": "1", "sender": "甲", "text": "问题"}

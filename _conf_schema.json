@@ -312,13 +312,13 @@
       },
       "features_expression_use_vector_expression": {
         "description": "表达精细档",
-        "hint": "使用嵌入模型召回候选，再由学习模型筛选。只提供表达参考，回复仍由 AstrBot 生成。",
+        "hint": "按语境和表达聚类召回，通过 MMR 降低相似表达同时入选的概率，再由学习模型选择示例。不会合并或删除表达。",
         "type": "bool",
         "default": false
       },
       "features_expression_vector_candidate_pool_size": {
         "description": "精细档候选池大小",
-        "hint": "二次筛选前最多保留的表达候选数。",
+        "hint": "经 MMR 筛选后交给学习模型的候选数上限（1～50），不是最终注入条数。",
         "type": "int",
         "default": 50
       },

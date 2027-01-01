@@ -8,10 +8,11 @@ from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass
 from typing import Awaitable, Callable, List, Optional, Set, Tuple
-import numpy as np
 
 from ...astrbot_compat.adapters.learning import generate_response_with_context
 from ..chat.message_receive.message import SessionMessage
+from ..chat.replyer.expression_vector_index import ExpressionVectorIndex
+from ..common.async_work import run_sync_work
 from ..common.data_models.message_component_data_model import MessageSequence, TextComponent
 from ..common.llm_json import parse_llm_json
 from ..common.logger import get_logger
@@ -56,7 +57,7 @@ class ExpressionLearner:
     def __init__(self, store: MemoryStore, provider: Callable[..., Awaitable[str]]) -> None:
         self.store = store
         self.provider = provider
-        self._vectors: OrderedDict[str, List[float]] = OrderedDict()
+        self._indexes: OrderedDict[Tuple[str, str, int], ExpressionVectorIndex] = OrderedDict()
         self.learning_status = "pending"
         self.learning_detail = ""
 
@@ -84,29 +85,32 @@ class ExpressionLearner:
     async def select_expressions(
         self, session_id: str, query: str, candidates: List[dict],
         embed: Callable[[List[str]], Awaitable[List[List[float]]]], count: int,
+        *, model_name: str, dimension: int,
     ) -> List[dict]:
-        """向量粗排后仅接受本会话候选编号，不允许筛选模型生成正文。"""
+        """聚类和 MMR 筛选后仅接受本会话候选编号，不允许筛选模型生成正文。"""
         candidates = [item for item in candidates if item["session_id"] == session_id]
         if not query.strip() or not candidates or count <= 0:
             return []
         if not await self.store.hooks.invoke("expression.select.before_select", session_id=session_id, query=query):
             return []
         texts = [f"情景：{item['situation']}\n风格：{item['style']}" for item in candidates]
-        vectors = {text: self._vectors[text] for text in texts if text in self._vectors}
-        missing = list(dict.fromkeys(text for text in texts if text not in vectors))
-        for start in range(0, len(missing), 16):
-            batch = missing[start:start + 16]
-            vectors.update(zip(batch, await embed(batch), strict=True))
-        for text in texts:
-            self._vectors[text] = vectors[text]
-            self._vectors.move_to_end(text)
-        while len(self._vectors) > 4096:
-            self._vectors.popitem(last=False)
+        key = (session_id, model_name, dimension)
+        snapshot = self._indexes.get(key)
+        if snapshot is None or snapshot.texts != texts:
+            vectors = dict(zip(snapshot.texts, snapshot.vectors, strict=True)) if snapshot is not None else {}
+            missing = list(dict.fromkeys(text for text in texts if text not in vectors))
+            for start in range(0, len(missing), 16):
+                batch = missing[start:start + 16]
+                vectors.update(zip(batch, await embed(batch), strict=True))
+            snapshot = await run_sync_work(ExpressionVectorIndex, texts, [vectors[text] for text in texts])
+        self._indexes[key] = snapshot
+        self._indexes.move_to_end(key)
+        while len(self._indexes) > 1 and sum(len(item.texts) for item in self._indexes.values()) > 4096:
+            self._indexes.popitem(last=False)
         query_vector, = await embed([query])
-        matrix = np.asarray([vectors[text] for text in texts], dtype=np.float32)
-        matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12)
-        scores = matrix @ np.asarray(query_vector, dtype=np.float32)
-        indices = np.argsort(-scores, kind="stable")[:global_config.expression.expression_vector_candidate_pool_size]
+        indices = await run_sync_work(
+            snapshot.select_candidates, query_vector, global_config.expression.expression_vector_candidate_pool_size,
+        )
         candidates = [candidates[index] for index in indices]
         candidate_lines = [
             f"{candidate['id']}: 情景={candidate['situation']} | 风格={candidate['style']}"

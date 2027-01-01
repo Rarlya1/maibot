@@ -8,12 +8,14 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 import json
+import numpy as np
 import sqlite3
 
 from maibot.astrbot_compat.core.planner_tools import PlannerTurn
 from maibot.astrbot_compat.utils import MESSAGE_ID_PREFIX, PlannerTraceStore
 from maibot.main import MaiBot
 from maibot.src.chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
+from maibot.src.chat.replyer.expression_vector_index import ExpressionVectorIndex
 from maibot.src.common.data_models.message_component_data_model import MessageSequence
 from maibot.src.config.config import global_config
 from maibot.src.learners.expression_learner import ExpressionLearner
@@ -55,7 +57,7 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
             self.store.upsert_expression(chat, "告别", "下次聊")
         pool = self.store.list_expressions("A") + self.store.list_expressions("B")
         for _ in range(2):
-            selected = await learner.select_expressions("A", "再见", pool, embed, 3)
+            selected = await learner.select_expressions("A", "再见", pool, embed, 3, model_name="test", dimension=2)
             self.assertEqual([item["id"] for item in selected], [1])
         self.assertEqual(embed.await_count, 3)
         item = SessionMessage(session_id="A", message_id="m", message_info=MessageInfo(UserInfo("99", "自己")),
@@ -71,6 +73,46 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
         self.assertFalse(self.store.get_recent_ai_review_logs("B"))
         self.store.hooks.listeners["expression.learn.after_extract"].append(AsyncMock(return_value=False))
         self.assertEqual((await learner.learn("A", [item], reflect=False)).written, 0)
+
+    def test_expression_cluster_selection_limits_and_repeated_vectors(self) -> None:
+        texts = [str(i) for i in range(100)]
+        vectors = np.random.default_rng(24).normal(size=(100, 32))
+        vectors[20:55] = vectors[0]
+        first = ExpressionVectorIndex(texts, vectors)
+        second = ExpressionVectorIndex(texts, vectors)
+        np.testing.assert_array_equal(first.labels, second.labels)
+        self.assertEqual(len(set(first.labels)), 80)
+        selected = first.select_candidates(vectors[1], 120)
+        self.assertEqual(len(set(selected)), 50)
+        self.assertEqual(selected, second.select_candidates(vectors[1], 50))
+        self.assertEqual(first.select_candidates(vectors[1], 1), [1])
+        with self.assertRaisesRegex(ValueError, "维度"):
+            first.select_candidates([1., 0.], 2)
+
+    async def test_expression_mmr_diversifies_selection_and_reuses_embeddings(self) -> None:
+        model = AsyncMock(return_value='{"selected_ids":[2,1,3,4]}')
+        learner = ExpressionLearner(self.store, model)
+        for style in ("复读对方原句", "整句复读", "反问一句"):
+            self.store.upsert_expression("A", "玩梗", style)
+        pool = self.store.list_expressions("A")
+        vectors = {
+            "情景：玩梗\n风格：复读对方原句": [8., 6.], "情景：玩梗\n风格：整句复读": [7.9, 6.1],
+            "情景：玩梗\n风格：反问一句": [7.6, -6.5], "情景：玩梗\n风格：接谐音梗": [0., 1.], "接梗": [1., 0.],
+        }
+        embed = AsyncMock(side_effect=lambda texts: [vectors[text] for text in texts])
+        self.enterContext(patch.object(global_config.expression, "expression_vector_candidate_pool_size", 2))
+        chosen = await learner.select_expressions("A", "接梗", pool, embed, 3, model_name="first", dimension=2)
+        self.assertEqual([item["id"] for item in chosen], [1, 3])
+        prompt = model.await_args.kwargs["system_prompt"]
+        self.assertIn("复读对方原句", prompt)
+        self.assertIn("反问一句", prompt)
+        self.assertNotIn("整句复读", prompt)
+        self.store.upsert_expression("A", "玩梗", "接谐音梗")
+        pool = self.store.list_expressions("A")
+        await learner.select_expressions("A", "接梗", pool, embed, 3, model_name="first", dimension=2)
+        self.assertEqual(embed.await_args_list[2].args[0], ["情景：玩梗\n风格：接谐音梗"])
+        await learner.select_expressions("A", "接梗", pool, embed, 3, model_name="second", dimension=2)
+        self.assertEqual(len(embed.await_args_list[4].args[0]), 4)
 
     async def test_expression_hooks_run_before_source_filter_and_ai_review(self) -> None:
         source = SessionMessage(

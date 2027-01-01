@@ -138,7 +138,7 @@ class ReplyEvents:
           整个注入，没有条数配置；插件保留这个上限是为了让「表达占多少上下文
           预算」可控，默认 3 条与上游常见的池子规模相当。
 
-        精细档通过向量检索与学习模型筛选结合本次语境。
+        精细档按向量簇与单条相关性打分，经 MMR 筛选后交给学习模型。
         """
         items = self.feature_store.list_expressions(
             session_id, checked_only=global_config.expression.expression_checked_only
@@ -165,6 +165,7 @@ class ReplyEvents:
             try:
                 chosen = await self.expression_learner.select_expressions(
                     session_id, query, candidates, self.embedding_service.get_embeddings, global_config.expression.inject_count,
+                    model_name=self.embedding_service.model_name(provider), dimension=provider.get_dim(),
                 )
             except Exception as exc:
                 logger.warning(f"[MaiBot] 表达精细档选择失败: {exc}", exc_info=True)
