@@ -6,7 +6,7 @@ from astrbot.api.star import Context, StarTools
 from collections import defaultdict
 from operator import attrgetter
 from pathlib import Path
-from typing import DefaultDict, Dict, List, Optional
+from typing import DefaultDict, Dict, List, Optional, Set
 import asyncio
 import functools
 import numpy as np
@@ -82,6 +82,7 @@ class PluginHost:
         self._learn_limit = 2
         self._learn_semaphore = asyncio.Semaphore(self._learn_limit)
         self._emoji_tasks: set[asyncio.Task] = set()
+        self._image_tasks: Set[asyncio.Task] = set()
         self.emoji_manager: Optional[EmojiManager] = None
         self.image_writeback = ImageMemoryWritebackService(self.memory_service)
         # 正在执行的事件处理器。terminate 时先取消并等它们退出,再关闭
@@ -425,7 +426,7 @@ class PluginHost:
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
         tasks = list(self._learn_tasks.values()) + list(self._emoji_tasks)
-        tasks += list(self._followups)
+        tasks += list(self._followups) + list(self._image_tasks)
         for task in (self._emoji_maintenance_task, self._emoji_cleanup_task, self._image_cleanup_task):
             if task is not None:
                 tasks.append(task)

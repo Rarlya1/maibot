@@ -1,6 +1,6 @@
 """隔离宿主数据目录，实际运行内核、摘要窗口和 Planner 图片工具。"""
 
-from astrbot.api.message_components import Plain
+from astrbot.api.message_components import Image as MessageImage, Plain
 from astrbot.api.star import StarTools
 from astrbot.core.star.star import StarMetadata
 from astrbot.core.star.star_manager import PluginManager
@@ -162,9 +162,16 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
         metadata = StarMetadata(
             name="maibot", author="Rarlya", star_cls_type=MaiBot, star_cls=self.plugin
         )
-        with patch.object(StarTools, "_context", None):
+        pending = asyncio.Event()
+        with patch.object(StarTools, "_context", None), patch.object(
+            self.plugin, "_writer_of_sent_images", new=lambda *_: pending.wait(),
+        ):
+            await self.plugin._write_sent_image_blocks(SimpleNamespace(unified_msg_origin=GROUP), [MessageImage(file="one")])
+            writer, = self.plugin._image_tasks
             manager = PluginManager(self.context, self.context.get_config())
             await manager._terminate_plugin(metadata)
+        self.assertTrue(writer.cancelled())
+        self.assertFalse(self.plugin._image_tasks)
         self.assertFalse(kernel._runtime_writer_lock.held)
         with closing(sqlite3.connect(self.flow._path)) as conn:
             counts = dict(conn.execute("SELECT session, COUNT(*) FROM pending GROUP BY session"))

@@ -1886,7 +1886,8 @@ class FollowupTest(IsolatedAsyncioTestCase):
         self.enterContext(patch.object(global_config.chat.reply_style, "group_quote_frequency", "never"))
         lookup = self.enterContext(patch("maibot.astrbot_compat.event.reply.find_sent_message_id", new=AsyncMock()))
         send = self.enterContext(patch.object(self.event, "send", new=AsyncMock()))
-        write = self.enterContext(patch.object(self.plugin, "_write_sent_image_blocks", new=AsyncMock()))
+        recognize = self.enterContext(patch.object(self.plugin, "_recognize_sent_image", side_effect=["图一", "", "表情"]))
+        append = self.enterContext(patch("maibot.astrbot_compat.event.reply.append_sent_image_blocks"))
         mark = self.enterContext(patch.object(self.plugin.emoji_manager, "update_emoji_usage_by_hash"))
         entry = {"message_id": "1", "text": "看看"}
         path = str(self.plugin.data_dir / "emoji.png")
@@ -1905,7 +1906,15 @@ class FollowupTest(IsolatedAsyncioTestCase):
         images = [Image(file="one"), Image(file="two"), Image.fromFileSystem(path)]
         self.assertEqual([call.args[0].chain for call in send.await_args_list],
                          [[Plain("第二段")], [Plain("纠正")], *[[image] for image in images]])
-        write.assert_awaited_once_with(self.event, images)
+        self.assertEqual(len(self.plugin._image_tasks), 1)
+        await asyncio.gather(*self.plugin._image_tasks)
+        self.assertFalse(self.plugin._image_tasks)
+        self.assertEqual([call.args[0] for call in recognize.await_args_list], images)
+        append.assert_awaited_once_with(self.manager, CHAT, [
+            {"type": "text", "text": "[图片]\n<image_content>图一</image_content>"},
+            {"type": "text", "text": "[图片]"},
+            {"type": "text", "text": "[图片]\n<image_content>表情</image_content>"},
+        ])
         mark.assert_called_once_with("selected")
         lookup.assert_not_awaited()
 
