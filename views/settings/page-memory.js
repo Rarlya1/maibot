@@ -323,7 +323,7 @@ export function MemoryPage() {
     <${Card} className="min-w-0">
       <${CardHeader}>
         <${CardTitle}>别名维护<//>
-        <p className="text-muted-foreground text-xs">人工别名会替代这个人在所有会话中的自动别名。候选来自当前会话中与该人物同时出现的实体。</p>
+        <p className="text-muted-foreground text-xs">人工别名会替代该平台用户的自动别名。候选来自与该人物同时出现的实体。</p>
       <//>
       <${CardContent} className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -346,7 +346,7 @@ export function MemoryPage() {
     <${Card} className="min-w-0 lg:col-span-2">
       <${CardHeader}>
         <${CardTitle}>画像覆写<//>
-        <p className="text-muted-foreground text-xs">用人工画像固定展示结果，保存空内容请使用撤销覆盖。</p>
+        <p className="text-muted-foreground text-xs">覆写对该平台用户的所有会话生效，恢复自动画像请使用撤销覆盖。</p>
       <//>
       <${CardContent} className="space-y-3">
         <${Textarea} aria-label="人物画像覆写" value=${profile} className="min-h-48" disabled=${maintenanceBusy} onChange=${event => setProfile(event.target.value)}/>
@@ -399,7 +399,7 @@ export function MemoryPage() {
             </form>
             <${Card} className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <${CardHeader} data-memory-records-result-header="true" className="mb-0! shrink-0 flex-row flex-wrap items-center space-y-0 gap-x-3 gap-y-1 border-b-0! shadow-none!">
-                ${profileQuery && html`<div className="mr-auto basis-full"><div className="text-sm font-medium">人物画像查询</div><p className="text-muted-foreground mt-1 text-xs">点击人物查看只读画像。编辑、证据纠错和别名维护请进入「记忆检修 → 画像维护」。</p></div>`}
+                ${profileQuery && html`<div className="mr-auto basis-full"><div className="text-sm font-medium">人物画像查询</div><p className="text-muted-foreground mt-1 text-xs">同一平台用户共用一份画像。未筛选时显示最近活跃会话，筛选会话可查看该会话的证据。</p></div>`}
                 ${hashes.length > 0 && html`<label className="flex cursor-pointer items-center gap-2 text-sm"><${Checkbox} aria-label="全选段落" size="sm" disabled=${pending || busy} checked=${selected.size === hashes.length ? true : selected.size > 0 ? "indeterminate" : false} onCheckedChange=${checked => setSelected(new Set(checked ? hashes : []))}/>全选段落</label>`}
                 ${selected.size > 0 && html`<${Button} variant="destructive" size="xs" disabled=${pending || busy} onClick=${async () => { if (await confirmAction(`删除选中的 ${selected.size} 条记忆段落？`, { title: "删除记忆", okText: "删除" })) await update("delete", { hashes: [...selected], chat_id }); }}><${Trash2}/>删除 ${selected.size} 条<//>`}
                 <span className="text-muted-foreground ml-auto text-xs">${views[view]} · 已载入 ${items.length} 条</span>

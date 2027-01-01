@@ -1038,7 +1038,7 @@
       },
       "memory_profile_enabled": {
         "description": "启用人物画像",
-        "hint": "根据已存的人物事实整理画像，供查询和回复参考。要让模型自动看到画像，还需开启「注入人物画像」。",
+        "hint": "同一平台实例的同一用户共用一份画像。聊天模型只能读取所有来源都在共享和方向许可范围内的画像，自动参考还需开启「注入人物画像」。",
         "type": "bool",
         "default": true
       },
@@ -1615,14 +1615,14 @@
       },
       "memory_heuristic_private_to_group_enabled": {
         "description": "允许私聊记忆进入群聊",
-        "hint": "启发式跨会话召回开启时，允许把私聊记忆用于群聊参考。可能暴露私人信息，请谨慎开启。",
+        "hint": "允许启发式跨会话召回将私聊记忆带入群聊，也允许群聊读取共享范围内含私聊来源的画像。可能暴露私人信息，请谨慎开启。",
         "type": "bool",
         "default": false,
         "advanced": true
       },
       "memory_heuristic_group_to_private_enabled": {
         "description": "允许群聊记忆进入私聊",
-        "hint": "启发式跨会话召回开启时，允许把群聊中的记忆用于私聊参考。",
+        "hint": "允许启发式跨会话召回将群聊记忆带入私聊，也允许私聊读取共享范围内含群聊来源的画像。",
         "type": "bool",
         "default": false,
         "advanced": true

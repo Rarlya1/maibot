@@ -21,7 +21,7 @@
 | H11 | 轻量私聊 | `src/maisaka/lightweight.py`、`maisaka_chat_lightweight.prompt`，桌宠日程走 `ScheduleService` | 仅匹配的私聊启用。按 AstrBot 标识匹配用户、平台或星号。正文仍由宿主生成，补充器在正文前运行，见 P22 | 宿主允许工具、主动发送与定时任务时才提供 `schedule`。仅管理当前会话和创建者的单次日程，完成或取消即移除，见 P37 |
 | H12 | 记忆后台巡检 | 周期执行真实嵌入探测；跳过已有待刷新任务的人物，对其余活跃人物强制刷新 | `background_task_service.py` 保留周期检查，仅在启动、降级、指纹待确认或配置与已启用向量库不一致时探测。人物巡检复用有效快照，成功后只移除本次检查的活动标记 | 新证据刷新队列、手动强制刷新与向量补齐独立运行，不因空闲巡检暂停 |
 | H13 | 图片记忆写回 | 持久化写回日志，失败时按消息 ID 重取组件 | 宿主没有原图历史。`image_writeback.sqlite3` 在同一事务保存任务和原图，成功后删除组件，保留任务键去重。 | 自动退避重试，重启恢复。记忆维护页可重试或清除失败任务。仅对成功暂存的原图有效。 |
-| H14 | 引用、转发与画像 | 递归展开引用与转发，画像回查 `PersonInfo` | `pending.sqlite3` 保存精简组件。先按会话、消息 ID 匹配同窗引用，再用平台附带正文；递归最多 5 层。`MaiBot.db` 的 `person_info` 按完整会话和用户 ID 绑定。 | 不按昵称合并人物，不跨会话回查引用；不凭空恢复宿主未提供的正文和群名片。 |
+| H14 | 引用、转发与画像 | 递归展开引用与转发，画像回查 `PersonInfo` | `pending.sqlite3` 保存精简组件。先按会话、消息 ID 匹配同窗引用，再用平台附带正文；递归最多 5 层。`MaiBot.db` 的 `person_info` 按平台实例和用户 ID 绑定，以 JSON 数组保存键，按群保存名片。 | 不按昵称合并人物，不跨会话回查引用；不凭空恢复宿主未提供的正文和群名片。 |
 | H15 | 入站表情 | 表情组件可携带图片及语义描述 | 优先取 `Face` 名称或平台原始段描述，其次显示表情 ID。真实表情图片可使用表情库标签。 | 平台 ID 不参与图片哈希匹配；未判定为表情的普通图片走原识图流程。 |
 
 ## 二、插件策略与行为差异
@@ -62,7 +62,7 @@
 | P31 | 主动 Planner 强制选择工具 | `src/maisaka/reasoning_engine.py` | 上游依靠行动提示和动作判断器。插件主动模式指定 `tool_choice="required"`，可用 `reply`、`wait` 或其他工具。该要求不传给生成正文的 AstrBot 主流程 | 被动和轻量模式使用 `auto`，不单设开关 |
 | P32 | 人物事实写回 | `main.py`、`src/services/memory_flow_service.py` | 需启用长期记忆和自动写回。每会话保留最近 8 条符合条件的发言，读取时再核对权限；截至回复目标最多取 3 条同人发言作为事实证据。旧事实仅重验可归属的记录 | `memory_person_fact_writeback_enabled`，默认开启 |
 | P33 | 正文模型的工具参考 | `reasoning_engine.py` → `runtime.py` → `handover.py` | `query_memory` 独立构造 `replyer_memory_reference`，含查询、实际检索模式、命中标题/类型及可读正文；跨会话来源和放宽条件单独标注，单次上限 2800 字。仅 Planner 预览包含原文回读编号。插件将本轮非控制工具的可读结果单独交给 AstrBot，去重后共用 5600 字临时预算。只附记忆检索条件、画像人物、图片与转发定位字段，失败回执标明失败；不转交宿主工具参数、思考、工具发现声明或历史工具链；`AstrBot 请求` 记录 `tool_result_chars`。 | 不单设开关 |
-| P34 | 人物定向记忆 | `builtin_tool/query_memory.py`、`memory_search_service.py` | 显式人物须在当前会话唯一解析，歧义或无匹配时报错。私聊省略人物时优先对端，未建立身份则不限定人物。按段落归属和人物绑定筛选，不把组合键用作实体名子串。仅在人物检索成功、未被过滤、无命中且有关键词时放宽检索，保留会话权限并明示不限定人物和时间 | 跟随长期记忆开关 |
+| P34 | 人物定向记忆 | `builtin_tool/query_memory.py`、`memory_search_service.py` | 用户 ID 在平台内解析，显式昵称须在当前会话唯一解析，歧义或无匹配时报错。私聊省略人物时优先对端，未建立身份则不限定人物。按段落归属和人物绑定筛选，不把组合键用作实体名子串。仅在人物检索成功、未被过滤、无命中且有关键词时放宽检索，保留会话权限并明示不限定人物和时间 | 跟随长期记忆开关 |
 | P35 | 工具发现与回执 | `src/maisaka/tool_discovery.py`、`reasoning_engine.py`、`astrbot_compat/core/astrbot_tools.py` | 按当前窗口内配对的 `tool_search` 调用和回执恢复工具，兼容旧版 `## 名称`。精确名称加 1000 分，其余按名称、前缀和描述累计评分，按 `limit` 返回。每轮复核宿主工具池，不恢复禁用工具，不重复提供插件自己的记忆和画像工具。超时、MCP 错误、参数错误和执行异常按失败处理。未展开工具失败时提示通过 `tool_search` 查看参数，轻量模式只对目录内的工具提示。整理前省略内联媒体，图片仅本轮有效；关键词回读正文共用 2800 字预算 | `planner_host_tools_enabled`、`tool_result_condense_enabled` |
 | P36 | 转发和图片定位 | `astrbot_compat/utils/forward.py`、`core/entries.py`、`builtin_tool/context.py`、`context/planner_history.py` | 合并转发继续展开为入口正文，摘要另存精简组件；Planner 的节点树只在本轮批次按消息编号保存，中途并入的消息也可逐层查看。仅含 ID 的嵌套转发按路径拉取。不同于上游，宿主历史不保存转发树。图片组件路径随图片哈希绑定，Planner 查询时只展示消息编号和路径，旧记录只有哈希时不推断路径。 | 否 |
 | P37 | 控制工具 | `builtin_tool/reply.py`、`wait.py`、`schedule.py` | 区分 `wait.seconds` 与 `reply.wait_seconds`，参数写反时允许更正，不直接结束本轮。单次日程的无时区 `due_at` 采用 AstrBot 会话设置的时区，未配置则使用系统时区。 | 沿用轻量私聊日程条件 |

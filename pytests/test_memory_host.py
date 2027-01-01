@@ -332,7 +332,7 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.model.text_chat.await_count, 1)
         store = (await self.service.get_kernel()).metadata_store
         claims = store.query("SELECT scope_id, value_text, authority FROM fact_claims")
-        self.assertEqual(claims, [{"scope_id": json.dumps([GROUP, "11"], separators=(",", ":")),
+        self.assertEqual(claims, [{"scope_id": json.dumps(["Mock", "11"], separators=(",", ":")),
                                    "value_text": "甲最喜欢打羽毛球", "authority": "direct_user"}])
         metadata = json.loads(store.query("SELECT metadata FROM paragraphs")[0]["metadata"])
         self.assertEqual(metadata["evidence_message_ids"], ["actual"])
@@ -358,13 +358,13 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
         )
         common = {
             "message": message, "fact": "她喜欢猫。", "evidence_quote": "我喜欢猫", "evidence_message_id": "m1",
-            "person_id": json.dumps([GROUP, "11"], separators=(",", ":")), "person_name": "甲", "session_id": GROUP,
+            "person_id": json.dumps(["Mock", "11"], separators=(",", ":")), "person_name": "甲", "session_id": GROUP,
         }
         self.assertTrue(verify_direct_person_fact(**common))
         with patch.object(message, "message_info", None):
             self.assertFalse(verify_direct_person_fact(**common))
         with patch.object(message.message_info.user_info, "user_id", " "):
-            empty_person = json.dumps([GROUP, " "], separators=(",", ":"))
+            empty_person = json.dumps(["Mock", " "], separators=(",", ":"))
             self.assertFalse(verify_direct_person_fact(**{**common, "person_id": empty_person}))
         for change in (
             {"session_id": PRIVATE}, {"evidence_message_id": "m2"}, {"person_id": "other"},

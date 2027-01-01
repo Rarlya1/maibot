@@ -9,6 +9,7 @@ class MetadataIdentityMixin:
     def observe_person_identity(
         self,
         *,
+        stream_id: str,
         person_id: str,
         platform: str,
         user_id: str,
@@ -43,6 +44,12 @@ class MetadataIdentityMixin:
                     (person_id, platform, user_id, canonical_name, now, now),
                 )
             conn.execute("UPDATE person_identities SET updated_at = ? WHERE person_id = ?", (now, person_id))
+            conn.execute(
+                """INSERT INTO person_profile_active_persons (stream_id, user_id, person_id, last_seen_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(stream_id, user_id, person_id) DO UPDATE SET last_seen_at = excluded.last_seen_at""",
+                (stream_id, user_id, person_id, now),
+            )
             for name in list(dict.fromkeys([canonical_name, *names])):
                 conn.execute(
                     """INSERT INTO person_identity_aliases(person_id, alias, group_id, first_seen, last_seen)

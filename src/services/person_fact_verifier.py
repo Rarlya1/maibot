@@ -1,11 +1,11 @@
 """核验自动人物事实是否能由目标用户原始发言直接支持。"""
 
 from typing import Optional
-import json
 import re
 import unicodedata
 
 from ..chat.message_receive.message import SessionMessage
+from ..person_info.person_info import get_person_id
 
 
 _TEMPORARY_MARKERS = ("今天", "昨天", "明天", "刚才", "暂时", "可能", "似乎", "也许", "打算", "计划")
@@ -60,7 +60,7 @@ def verify_direct_person_fact(
     user_id = user_info.user_id.strip() if user_info else ""
     if not session_id.strip() or not user_id:
         return False
-    if json.dumps([session_id, user_id], ensure_ascii=False, separators=(",", ":")) != person_id:
+    if get_person_id(session_id, user_id) != person_id:
         return False
     message_text = unicodedata.normalize("NFKC", message.processed_plain_text).casefold()
     quoted_text = unicodedata.normalize("NFKC", evidence_quote).casefold().strip()

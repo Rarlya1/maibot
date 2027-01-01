@@ -13,6 +13,7 @@ from maibot.scripts.migrate_maibot_memory import migrate
 from maibot.src.A_memorix.core.runtime.runtime_writer_lock import RuntimeWriterLock
 from maibot.src.A_memorix.core.storage.metadata_store import MetadataStore
 from maibot.src.A_memorix.core.utils.memory_scope import PARAGRAPH_SCOPE_CTE
+from maibot.src.person_info.reset_session_profiles import reset_session_profiles
 
 
 class LegacyMigrationTest(TestCase):
@@ -71,6 +72,39 @@ class LegacyMigrationTest(TestCase):
             self.assertEqual(store.get_person_profile_override('["A","1"]')["override_text"], "手工")
             self.assertEqual(store.get_latest_person_profile_snapshot('["B","1"]')["profile_text"], "乙")
             self.assertEqual(store.get_image_asset("a" * 64)["status"], "missing")
+
+    def test_session_profile_reset_is_explicit_and_preserves_platform_profiles(self) -> None:
+        migrate(self.root, self.target, self.cache)
+        old = '["Mock:GroupMessage:A","11"]'
+        with closing(sqlite3.connect(self.root / "MaiBot.db")) as db:
+            db.execute("CREATE TABLE person_info(person_id,platform)")
+            db.execute("INSERT INTO person_info VALUES (?,?)", (old, "Mock:GroupMessage:A"))
+            db.commit()
+        with closing(MetadataStore(self.target / "metadata")) as store:
+            store.connect()
+            store.upsert_person_profile_snapshot(old, "旧画像")
+            store.upsert_person_profile_snapshot('["Mock","11"]', "新画像")
+            count = store.count_paragraphs()
+        self.assertEqual(reset_session_profiles(self.target), {})
+        request = self.target / ".reset-session-profiles"
+        request.touch()
+        lock = RuntimeWriterLock(self.target / ".a_memorix_runtime_writer.lock")
+        lock.acquire()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "已有活动写者"):
+                reset_session_profiles(self.target)
+        finally:
+            lock.release()
+        self.assertTrue(request.exists())
+        result = reset_session_profiles(self.target)
+        self.assertEqual(result["person_profile_snapshots"], 1)
+        self.assertEqual(result["people.person_info"], 1)
+        self.assertFalse(request.exists())
+        with closing(MetadataStore(self.target / "metadata")) as store:
+            store.connect()
+            self.assertEqual(store.count_paragraphs(), count)
+            self.assertIsNone(store.get_latest_person_profile_snapshot(old))
+            self.assertEqual(store.get_latest_person_profile_snapshot('["Mock","11"]')["profile_text"], "新画像")
 
     def test_lock_and_transaction_rollback(self) -> None:
         lock = RuntimeWriterLock(self.target / ".a_memorix_runtime_writer.lock")

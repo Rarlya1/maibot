@@ -89,7 +89,7 @@ class PlannerInjectionTest(IsolatedAsyncioTestCase):
             anchor_message=anchor, pending_messages=[other, anchor], memory_service=service,
         )
         service.profile_admin.assert_awaited_once_with(
-            action="query", person_id='["Mock:GroupMessage:A","11"]', limit=4, context_text="要去游泳吗",
+            action="query", person_id='["Mock","11"]', chat_id="Mock:GroupMessage:A", limit=4, context_text="要去游泳吗",
         )
         self.assertEqual(len(blocks), 1)
         for expected in ("阿明：", "喜欢骑行", "第二条", "未确认，不可当作确定事实", "可能喜欢游泳"):

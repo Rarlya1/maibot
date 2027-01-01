@@ -1,4 +1,4 @@
-"""真实入站消息、人物主档与记忆身份按完整会话隔离。"""
+"""真实入站消息按平台用户登记人物主档，按群保存名片。"""
 
 from astrbot.api.message_components import Forward, Plain, Reply
 from astrbot.api.star import StarTools
@@ -45,11 +45,14 @@ class PersonInfoTest(IsolatedAsyncioTestCase):
             self.event.message_obj.message_id = uid
             await self.plugin.on_feature_message(self.event)
         self.assertIsNone(await self.service.resolve_chat_identity(GROUP, "群内称呼"))
-        self.assertIsNone(await self.service.resolve_chat_identity(PRIVATE, "101"))
+        self.assertIsNone(await self.service.resolve_chat_identity("Other:FriendMessage:101", "101"))
         identity = await self.service.resolve_chat_identity(GROUP, "101", user_id_only=True)
         self.assertIn("原始昵称", identity["aliases"])
         self.assertIn("群内称呼", identity["aliases"])
+        self.assertEqual(identity, await self.service.resolve_chat_identity(PRIVATE, "101"))
+        self.assertEqual(identity["platform"], "Mock")
         Person.register_person(PRIVATE, "101", "私人昵称")
+        Person.register_person("Mock:GroupMessage:C", "101", "其他昵称", "C", "其他群名片")
         Person.register_person(GROUP, "101", "新昵称", "person-info-A", "新群名片")
         async with self.service.use_kernel() as kernel:
             profile = PersonProfileService(metadata_store=kernel.metadata_store)
@@ -58,8 +61,12 @@ class PersonInfoTest(IsolatedAsyncioTestCase):
             self.assertIn("新昵称", aliases)
             self.assertNotIn("私人昵称", aliases)
             private, _, _ = profile.get_person_aliases(get_person_id(PRIVATE, "101"))
-            self.assertNotIn("新群名片", private)
-            self.assertIn("私人昵称", private)
+            self.assertEqual(aliases, private)
+            self.assertIn("其他群名片", private)
+            self.assertEqual(get_person_id(GROUP, "101"), get_person_id("Mock", "101"))
+        person = Person.register_person(GROUP, "101", "新昵称", "person-info-A", "")
+        self.assertNotIn("新群名片", person.group_cardname)
+        self.assertIn("其他群名片", person.group_cardname)
 
     async def test_filtered_sender_not_registered(self) -> None:
         self.event.get_sender_id.return_value = "filtered"

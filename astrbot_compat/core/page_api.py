@@ -22,13 +22,13 @@ from typing import Any, Dict, Iterable, Optional
 import asyncio
 import base64
 import io
-import json
 
 from ...src.A_memorix.core.utils.memory_scope import PARAGRAPH_SCOPE_CTE
 from ...src.common.async_work import run_sync_work
 from ...src.config.config import global_config
 from ...src.emoji_system import run_emoji_cache_cleanup
 from ...src.emoji_system.semantic_match import schedule_emoji_index
+from ...src.person_info.person_info import get_person_id
 from ...src.services import sharing_group_service
 from ...src.services.embedding_service import EmbeddingService
 from ...src.services.image_writeback_journal import ImageWritebackJournal
@@ -669,19 +669,20 @@ class PageApi:
 
     async def list_profiles(self):
         page = await self._query_memory_records("""
-            SELECT json_extract(ids.person_id,'$[1]') person_id, json_extract(ids.person_id,'$[0]') chat_id,
-                   COALESCE(i.canonical_name, json_extract(ids.person_id,'$[1]')) name,
+            SELECT i.user_id person_id, a.stream_id chat_id, i.canonical_name name,
                    COALESCE(o.override_text,s.profile_text) profile, COALESCE(s.profile_text,'') auto_profile_text,
                    COALESCE(json_array_length(s.evidence_ids_json),0) evidence_count,
                    o.person_id IS NOT NULL is_override, COALESCE(o.updated_at,s.updated_at) updated_at
             FROM (SELECT person_id FROM person_profile_snapshots UNION SELECT person_id FROM person_profile_overrides) ids
-            LEFT JOIN person_identities i ON i.person_id=ids.person_id
+            JOIN person_identities i ON i.person_id=ids.person_id
+            JOIN person_profile_active_persons a ON a.person_id=i.person_id AND a.stream_id=(
+                SELECT stream_id FROM person_profile_active_persons WHERE person_id=i.person_id
+                  AND (:chat_id='' OR stream_id=:chat_id) ORDER BY last_seen_at DESC,stream_id LIMIT 1)
             LEFT JOIN person_profile_snapshots s ON s.person_id=ids.person_id AND s.profile_version=(
                 SELECT MAX(profile_version) FROM person_profile_snapshots WHERE person_id=ids.person_id)
             LEFT JOIN person_profile_overrides o ON o.person_id=ids.person_id
-            WHERE json_valid(ids.person_id) AND (:chat_id='' OR json_extract(ids.person_id,'$[0]')=:chat_id)
-              AND (:keyword='' OR instr(lower(name),lower(:keyword)) OR instr(lower(profile),lower(:keyword))
-                   OR instr(json_extract(ids.person_id,'$[1]'),:keyword))
+            WHERE (:keyword='' OR instr(lower(name),lower(:keyword)) OR instr(lower(profile),lower(:keyword))
+                   OR instr(i.user_id,:keyword))
             ORDER BY updated_at DESC, ids.person_id
         """)
         for row in page["items"]:
@@ -692,7 +693,7 @@ class PageApi:
         """人物管理必须使用页面选中的会话，不通过同名人物推断归属。"""
         if not chat_id or not person_id:
             return error_response("缺少会话或人物 ID")
-        identity = json.dumps([chat_id, person_id], ensure_ascii=False, separators=(",", ":"))
+        identity = get_person_id(chat_id, person_id)
         async with self.plugin.memory_service.use_kernel() as kernel:
             result = await kernel.memory_profile_admin(action=action, person_id=identity, chat_id=chat_id, **params)
         if not result["success"] and action != "delete_override":

@@ -43,7 +43,7 @@ class Store:
     def get_person_profile_alias_override(self, person_id: str) -> Optional[Dict[str, Any]]:
         return None
 
-    def observe_person_identity(self, *, person_id, platform, user_id, aliases, group_id, preferred_name):
+    def observe_person_identity(self, *, stream_id, person_id, platform, user_id, aliases, group_id, preferred_name):
         identity = self.people.get(person_id)
         if identity is None:
             name = next((alias for alias in aliases if alias), user_id) or user_id
@@ -219,7 +219,7 @@ class SummaryComponentsTest(TestCase):
         context = self.context()
         context.render()
         quoted = context.references[
-            json.dumps([SESSION, "200"], ensure_ascii=False, separators=(",", ":"))
+            json.dumps(["Mock", "200"], ensure_ascii=False, separators=(",", ":"))
         ]
         text = context.restore_text(f"我同意 {quoted} 的看法")
         self.assertIn("被引用者", text)

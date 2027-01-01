@@ -196,15 +196,21 @@ class MemoryService(AMemorixHostService):
     async def resolve_chat_identity(
         self, chat_id: str, identifier: str, *, user_id_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """按当前会话的用户 ID 或唯一别名查找人物，不能用跨会话同名认领身份。"""
+        """以平台用户 ID 为准；仅在当前会话内按唯一别名解析人物。"""
         async with self.use_kernel() as kernel:
             store = kernel.metadata_store
             person_id = get_person_id(chat_id, identifier)
             identity = await run_sync_work(store.get_person_identity, person_id)
             if identity or user_id_only:
                 return identity
-            candidates = await run_sync_work(store.find_person_identities, identifier, platform=chat_id)
-            return candidates[0] if len(candidates) == 1 else None
+            rows = await run_sync_work(store.query, """
+                SELECT DISTINCT a.person_id FROM person_identity_aliases a
+                JOIN person_profile_active_persons p ON p.person_id=a.person_id
+                WHERE p.stream_id=? AND a.alias=? LIMIT 2
+            """, (chat_id, identifier.strip()))
+            if len(rows) == 1:
+                return await run_sync_work(store.get_person_identity, rows[0]["person_id"])
+            return None
 
     async def search(
         self,

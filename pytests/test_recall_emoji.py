@@ -61,8 +61,8 @@ class RecallEmojiTest(IsolatedAsyncioTestCase):
         self.enterContext(patch("maibot.src.maisaka.memory.heuristic_injector.load_history", return_value=history))
         hit = MemoryHit("上次的杭州之行", source=f"chat_summary:{group}")
         other = MemoryHit("私聊", source=f"chat_summary:{private}")
-        person = MemoryHit("甲喜欢西湖", source=f'person_fact:["{group}","11"]')
-        unrelated = MemoryHit("乙喜欢西湖", source=f'person_fact:["{group}","22"]')
+        person = MemoryHit("甲喜欢西湖", source='person_fact:["Mock","11"]', metadata={"chat_id": group})
+        unrelated = MemoryHit("乙喜欢西湖", source='person_fact:["Mock","22"]', metadata={"chat_id": group})
         service = SimpleNamespace(plugin=SimpleNamespace(context=SimpleNamespace(conversation_manager=None)),
                                   search=AsyncMock(return_value=MemorySearchResult(hits=[
                                       other, unrelated, MemoryHit("没有来源"), hit, hit, person,
@@ -118,7 +118,7 @@ class RecallEmojiTest(IsolatedAsyncioTestCase):
         for excluded in ("别人的引用", "别的群", "通知", "system_reminder", "消息id：1", "base64"):
             self.assertNotIn(excluded, prompt)
 
-    async def test_impression_active_mention_and_quote_stay_in_current_session(self) -> None:
+    async def test_impression_active_mention_and_quote_use_allowed_sources(self) -> None:
         group = "Mock:GroupMessage:A"
         other = "Mock:GroupMessage:B"
         pending = SessionMessage(
@@ -128,9 +128,14 @@ class RecallEmojiTest(IsolatedAsyncioTestCase):
         )
         history = [{"role": "assistant", "content": "聊聊"}, {"role": "user", "content": "旧正文\n消息id：new"}]
         self.enterContext(patch("maibot.src.maisaka.memory.heuristic_injector.load_history", return_value=history))
-        hits = [MemoryHit(uid, source=f'person_fact:["{group}","{uid}"]') for uid in ("11", "22", "33", "44")]
+        hits = [
+            MemoryHit(uid, source=f'person_fact:["Mock","{uid}"]', metadata={"chat_id": group})
+            for uid in ("11", "22", "33", "44")
+        ]
         hits.extend([
-            MemoryHit("其他群同用户", source=f'person_fact:["{other}","11"]'),
+            MemoryHit("其他群同用户", source='person_fact:["Mock","11"]', metadata={"chat_id": other}),
+            MemoryHit("未授权会话", source='person_fact:["Mock","11"]', metadata={"chat_id": "Mock:FriendMessage:11"}),
+            MemoryHit("来源未知", source='person_fact:["Mock","11"]'),
             MemoryHit("其他群事件", hit_type="episode", source=f"chat_summary:{other}"),
             MemoryHit("跨群摘要", source=f"chat_summary:{other}"),
         ])
@@ -142,7 +147,7 @@ class RecallEmojiTest(IsolatedAsyncioTestCase):
                                          heuristic_recall_enabled=True, heuristic_recall_limit=6))
         with patch.object(injector._impression_client, "generate_response", return_value=SimpleNamespace(response="行程")) as llm:
             result = await injector.build_injection_message(group, [pending])
-        self.assertEqual([hit.content for hit in result], ["11", "22", "33", "跨群摘要"])
+        self.assertEqual([hit.content for hit in result], ["11", "22", "33", "其他群同用户", "跨群摘要"])
         self.assertEqual(service.search.await_args.kwargs["limit"], 20)
         self.assertIn("聊聊", llm.await_args.args[0])
         self.assertNotIn("旧正文", llm.await_args.args[0])

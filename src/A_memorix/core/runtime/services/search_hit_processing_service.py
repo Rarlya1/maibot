@@ -336,15 +336,14 @@ class MemorySearchHitProcessingService(KernelServiceBase):
             if scope_kind == "global" or (scope_kind == "chat" and owners & allowed_chat_ids):
                 paragraph_hash = str(paragraph.get("hash", "") or "").strip()
                 if paragraph_hash:
+                    bindings = [paragraph_chat_metadata(metadata, owner) for owner in owners & allowed_chat_ids]
                     if person_id:
-                        binding = paragraph_chat_metadata(metadata, chat_id)
-                        if person_id not in (binding.get("person_ids") or ()):
+                        bindings = [item for item in bindings if person_id in (item.get("person_ids") or ())]
+                        if not bindings:
                             continue
                     paragraph_ids.add(paragraph_hash)
                     if len(owners) > 1 or "dedup_chat_bindings" in metadata:
-                        shared_bindings[paragraph_hash] = [
-                            paragraph_chat_metadata(metadata, owner) for owner in owners & allowed_chat_ids
-                        ]
+                        shared_bindings[paragraph_hash] = bindings
 
         relation_ids: set[str] = set()
         entity_ids: set[str] = set()

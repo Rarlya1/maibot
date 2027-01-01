@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from time import time
 from typing import Dict, List, Optional, Sequence, Set
-import json
 
 from ....astrbot_compat.adapters.memory_model import LLMServiceClient
 from ....astrbot_compat.core.entries import _normalise_content, history_sender
@@ -16,6 +15,7 @@ from ...common.data_models.message_component_data_model import AtComponent, Repl
 from ...common.logger import get_logger
 from ...common.prompt_i18n import load_prompt
 from ...config.config import global_config, parse_session_id
+from ...person_info.person_info import get_person_id
 from ...services.memory_service import MemoryHit, MemoryService
 from ..scenes.factory import get_scene, is_group_session_id
 
@@ -261,7 +261,7 @@ class HeuristicMemoryInjector:
             return source == f"{_SOURCE_CHAT_SUMMARY_PREFIX}{context.session_id}"
 
         if source_type == "person_fact" or source.startswith(_SOURCE_PERSON_FACT_PREFIX):
-            return person_id in context.active_person_ids and (not chat_id or chat_id == context.session_id)
+            return person_id in context.active_person_ids and chat_id in context.shared_chat_ids
 
         if not chat_id and source.startswith(_SOURCE_CHAT_SUMMARY_PREFIX):
             chat_id = source[len(_SOURCE_CHAT_SUMMARY_PREFIX) :].strip()
@@ -271,7 +271,7 @@ class HeuristicMemoryInjector:
     def _collect_active_person_ids(messages: Sequence[SessionMessage]) -> Set[str]:
         person_ids: Set[str] = set()
         for message in messages:
-            # 宿主的人物键以完整会话为平台，同一用户在群聊与私聊中的事实分开。
+            # 同平台人物共用身份，事实的可见范围另按来源会话判断。
             user_ids = {message.sender_id}
             for component in message.raw_message.components:
                 if isinstance(component, AtComponent):
@@ -280,7 +280,7 @@ class HeuristicMemoryInjector:
                     user_ids.add(component.target_message_sender_id)
             for user_id in user_ids:
                 if message.session_id and user_id:
-                    person_ids.add(json.dumps([message.session_id, user_id], ensure_ascii=False, separators=(",", ":")))
+                    person_ids.add(get_person_id(message.session_id, user_id))
         return person_ids
 
     @staticmethod

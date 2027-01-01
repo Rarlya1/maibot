@@ -10,6 +10,8 @@ import json
 from ...astrbot_compat.adapters import memory
 from ..common.async_work import run_sync_work
 from ..config.config import global_config
+from ..person_info.person_info import get_person_id
+from ..person_info.reset_session_profiles import reset_session_profiles
 from .core.runtime.admin_contracts import (
     AdminContractError,
     dispatch_admin_command,
@@ -112,6 +114,7 @@ class AMemorixHostService:
                 await self._close_kernel()
             if self._kernel is None:
                 kernel = SDKMemoryKernel(plugin_root=package_root(), config=self._config)
+                await run_sync_work(reset_session_profiles, kernel.data_dir)
                 await kernel.initialize()
                 self._kernel = kernel
                 set_runtime_kernel(kernel)
@@ -188,12 +191,38 @@ class AMemorixHostService:
         if component_name in {"ingest_summary", "ingest_text"}:
             return await self._dispatch_ingest_write(kernel, component_name, payload)
 
-        if component_name == "get_person_profile":
-            return await kernel.get_person_profile(
-                person_id=json.dumps([payload["chat_id"], payload["person_id"]], ensure_ascii=False, separators=(",", ":")),
-                chat_id=str(payload.get("chat_id", "") or ""),
-                limit=max(1, int(payload.get("limit", 10) or 10)),
-            )
+        if component_name == "get_person_profile" or (
+            component_name == "memory_profile_admin" and payload["action"] == "query" and payload.get("chat_id")
+        ):
+            from ..maisaka.scenes.factory import get_session_scene, is_group_session_id
+
+            chat_id = payload["chat_id"]
+            if component_name == "get_person_profile":
+                user_id = payload["person_id"]
+                person_id = get_person_id(chat_id, user_id)
+            else:
+                person_id = payload["person_id"]
+                _, user_id = json.loads(person_id)
+            # 画像摘要不能逐句拆出来源；只有全部来源可见时才能交给聊天模型。
+            scope = self.plugin.memory_scope
+            sources = await run_sync_work(kernel.metadata_store.query, """
+                SELECT stream_id FROM person_profile_active_persons WHERE person_id=?
+            """, (person_id,))
+            streams = {row["stream_id"] for row in sources}
+            scope.session_ids.update(streams)
+            allowed = scope.search_chat_ids(chat_id)
+            scene = get_session_scene(chat_id)
+            if not streams or not scope.allowed(chat_id, user_id) or any(
+                not scope.allowed(source, user_id)
+                or (allowed is not None and source not in allowed)
+                or not scene.allows_memory_from(is_group_session_id(source))
+                for source in streams
+            ):
+                return {"success": True, "summary": ""}
+            if component_name == "get_person_profile":
+                return await kernel.get_person_profile(
+                    person_id=person_id, chat_id=chat_id, limit=max(1, int(payload.get("limit", 10) or 10)),
+                )
 
         if component_name == "maintain_memory":
             return await kernel.maintain_memory(

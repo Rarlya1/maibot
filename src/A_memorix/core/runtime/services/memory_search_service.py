@@ -55,19 +55,18 @@ class MemorySearchService(KernelServiceBase):
             return {"summary": "", "hits": [], "error": str(exc), **self._search_status_fields()}
 
         hit_service = self._kernel._get_search_hit_service()
-        # AstrBot 人物键是会话和用户的组合，不是实体名称。先验证会话归属，
-        # 再用绑定的段落收窄候选集，不能把组合键交给时序检索做名称子串匹配。
+        # 人物身份跨会话共用，按授权会话内的段落绑定收窄检索，不把人物键当作实体名称。
         identity = self.metadata_store.get_person_identity(request.person_id) if request.person_id else None
         if identity:
-            owner = identity["platform"]
-            allowed = hit_service._resolve_allowed_chat_ids(request.chat_id, shared_chat_ids)
-            if allowed and owner not in allowed:
+            if not request.chat_id and not shared_chat_ids:
+                rows = self.metadata_store.query(
+                    "SELECT stream_id FROM person_profile_active_persons WHERE person_id=?", (request.person_id,)
+                )
+                shared_chat_ids = tuple(row["stream_id"] for row in rows)
+            scope = hit_service._resolve_retrieval_scope(request.chat_id, shared_chat_ids, person_id=request.person_id)
+            if scope is None or scope.empty:
                 return await self._finalize_search_response([])
-            scope = hit_service._resolve_retrieval_scope(owner, person_id=request.person_id)
-            if scope.empty:
-                return await self._finalize_search_response([])
-            shared_chat_ids = ()
-            request = replace(request, chat_id=owner, shared_chat_ids=(), person_id="")
+            request = replace(request, shared_chat_ids=shared_chat_ids, person_id="")
         else:
             scope = hit_service._resolve_retrieval_scope(request.chat_id, shared_chat_ids)
 

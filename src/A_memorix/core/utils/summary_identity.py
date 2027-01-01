@@ -31,15 +31,18 @@ def observe_identity(
     group_id: str = "",
     refresh_profile: bool = False,
 ) -> Dict[str, Any]:
-    """宿主的统一消息来源同时包含平台、消息类型和会话，人物在该范围内唯一。"""
+    """身份按平台用户归一，完整会话仅用于记录人物的活跃范围。"""
     if not platform.strip() or not user_id.strip():
         raise ValueError("消息缺少真实的发送者 platform/user_id")
+    stream_id = platform
+    platform = stream_id.partition(":")[0].strip()
     person_id = get_person_id(platform, user_id)
     if refresh_profile:
         override = store.get_person_profile_alias_override(person_id)
         if override:
             aliases = [*aliases, *override["aliases"]]
     return store.observe_person_identity(
+        stream_id=stream_id,
         person_id=person_id,
         platform=platform,
         user_id=user_id,

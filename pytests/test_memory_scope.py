@@ -386,9 +386,12 @@ class MemoryScopeTest(IsolatedAsyncioTestCase):
             self.assertNotIn("未命中", result["content"])
         outside = await self.service.search("厦门行程", chat_id=GROUP, person_id=identity["person_id"])
         self.assertTrue(outside.success, outside.error)
-        self.assertFalse(outside.hits)
+        self.assertNotIn(SECRET, str(outside.hits))
         self.plugin.memory_config["memory_shared_enabled"] = True
         await self.plugin.memory_flow.start()
+        bound = await self.service.search("厦门行程", chat_id=GROUP, person_id=identity["person_id"])
+        self.assertIn(SECRET, str(bound.hits))
+        self.assertNotIn("乙队", str(bound.hits))
         shared = await turn.runtime.execute("query_memory", {"query": "厦门行程"})
         self.assertIn("[其他私聊] " + SECRET, shared["content"])
         self.assertNotIn(PRIVATE, shared["content"])
@@ -502,7 +505,7 @@ class MemoryScopeTest(IsolatedAsyncioTestCase):
             self.assertNotIn("不可见字段", text)
 
     async def test_same_name_profile_and_reply_injection(self) -> None:
-        for chat, uid, text in ((GROUP, "11", "喜欢游泳"), (PRIVATE, "11", SECRET), (GROUP, "22", "喜欢围棋")):
+        for chat, uid, text in ((GROUP, "11", "喜欢游泳"), (PRIVATE, "33", SECRET), (GROUP, "22", "喜欢围棋")):
             identity = observe_identity(self.store, platform=chat, user_id=uid, aliases=["阿明"])
             self.store.upsert_person_profile_snapshot(identity["person_id"], text)
         turn = PlannerTurn(
@@ -536,6 +539,32 @@ class MemoryScopeTest(IsolatedAsyncioTestCase):
         self.assertIn("喜欢游泳", block)
         self.assertNotIn("喜欢围棋", block)
         self.assertNotIn(SECRET, block)
+
+    async def test_shared_profile_uses_platform_identity_and_checks_sources(self) -> None:
+        for chat in (GROUP, PRIVATE, OTHER):
+            identity = observe_identity(self.store, platform=chat, user_id="11", aliases=["甲"])
+            self.assertEqual(identity["person_id"], '["Mock","11"]')
+        self.store.upsert_person_profile_snapshot(identity["person_id"], SECRET)
+        all_profiles = (await self.api.list_profiles())["items"]
+        self.assertEqual([item["chat_id"] for item in all_profiles], [OTHER])
+        self.request.query = MultiDict({"chat_id": GROUP})
+        page = await self.api.list_profiles()
+        self.assertEqual([(item["chat_id"], item["person_id"]) for item in page["items"]], [(GROUP, "11")])
+        self.assertFalse((await self.service.get_person_profile("11", chat_id=GROUP)).summary)
+        self.plugin.memory_config["memory_shared_enabled"] = True
+        await self.plugin.memory_flow.start()
+        config = global_config.a_memorix.integration
+        with patch.object(config, "heuristic_memory_private_to_group_enabled", True), \
+                patch.object(config, "heuristic_memory_group_to_private_enabled", True):
+            for chat in (GROUP, OTHER, PRIVATE):
+                self.assertEqual((await self.service.get_person_profile("11", chat_id=chat)).summary, SECRET)
+            result = await self.service.profile_admin(action="query", person_id=identity["person_id"], chat_id=GROUP)
+            self.assertEqual(result["profile_text"], SECRET)
+            self.assertFalse((await self.service.get_person_profile("11", chat_id="Other:GroupMessage:A")).summary)
+            config.heuristic_memory_private_to_group_enabled = False
+            self.assertFalse((await self.service.get_person_profile("11", chat_id=GROUP)).summary)
+            result = await self.service.profile_admin(action="query", person_id=identity["person_id"], chat_id=GROUP)
+            self.assertNotIn(SECRET, str(result))
 
     async def test_relation_maintenance(self) -> None:
         result = await self.service.ingest_text(

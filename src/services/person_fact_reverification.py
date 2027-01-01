@@ -5,6 +5,7 @@ import json
 
 from ..common.async_work import run_sync_work
 from ..common.logger import get_logger
+from ..person_info.person_info import get_person_id
 from .memory_service import MemoryService
 
 
@@ -65,8 +66,11 @@ async def reclassify_historical_person_facts(
             continue
         if not isinstance(identity, list) or len(identity) != 2 or not all(isinstance(v, str) and v for v in identity):
             continue
-        chat, user = identity
-        if metadata.get("platform") != chat or not memory_service.plugin.memory_scope.allowed(chat, user):
+        chat = metadata.get("chat_id")
+        user = identity[1]
+        if not chat or metadata.get("platform") != chat or get_person_id(chat, user) != row["person_id"]:
+            continue
+        if not memory_service.plugin.memory_scope.allowed(chat, user):
             continue
         current = await memory_service.fact_admin(action="get", claim_id=str(row["claim_id"]))
         claim = current.get("claim") if isinstance(current, dict) else None

@@ -51,7 +51,7 @@ def _resolve_candidate(
     clean_person_name = _clean_text(person_name)
     if not clean_user_id or clean_user_id == message.bot_user_id:
         return None
-    # 画像按完整会话和真实用户 ID 归属，不能用群昵称认领其他人的画像。
+    # 画像按平台和真实用户 ID 归属，不能用群昵称认领其他人的画像。
     person_id = get_person_id(message.session_id, clean_user_id)
     return PersonProfileCandidate(
         person_id=person_id,
@@ -202,6 +202,7 @@ async def build_person_profile_injection_messages(
             payload = await memory_service.profile_admin(
                 action="query",
                 person_id=candidate.person_id,
+                chat_id=anchor_message.session_id,
                 limit=PROFILE_QUERY_LIMIT,
                 context_text=context_text,
             )
