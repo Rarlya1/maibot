@@ -1528,11 +1528,11 @@ class FollowupTest(IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_fine_expression_pool_only_embeds_eligible_candidates(self) -> None:
+    async def test_fine_expression_pool_only_selects_eligible_candidates(self) -> None:
         for i in range(11):
             self.plugin.feature_store.upsert_expression(CHAT, "跟风", f"回声{i}", checked=i < 10, modified_by="user")
         self.plugin.feature_store.upsert_expression("other", "跟风", "别群", checked=True, modified_by="user")
-        provider = MagicMock(provider_config={"embedding_model": "test"})
+        provider = MagicMock(provider_config={"id": "test", "embedding_model": "test"})
         provider.get_dim.return_value = 2
         provider.get_embeddings = AsyncMock(side_effect=lambda texts: [[1., 0.] for _ in texts])
         self.plugin.context.get_all_embedding_providers.return_value = [provider]
@@ -1545,12 +1545,17 @@ class FollowupTest(IsolatedAsyncioTestCase):
             provider.get_embeddings.assert_not_awaited()
             model.assert_not_awaited()
         with patch.object(global_config.expression, "use_vector_expression", True):
+            service = self.plugin.expression_vector_service
+            with patch.object(service.index, "_calculate_history_backfill_interval", return_value=0):
+                service.start(self.plugin.embedding_service)
+                await service.index._history_backfill_task
+            self.assertEqual(provider.get_embeddings.await_count, 3 + 12)
             selected = await self.plugin._pick_expressions(CHAT, "接梗")
         self.assertEqual([item["id"] for item in selected], [1, 2])
-        self.assertEqual(provider.get_embeddings.await_count, 2)
-        self.assertCountEqual(provider.get_embeddings.await_args_list[0].args[0], [
-            f"情景：跟风\n风格：回声{i}" for i in range(10)
-        ])
+        provider.get_embeddings.assert_awaited_with(["接梗"])
+        prompt = model.await_args.kwargs["system_prompt"]
+        self.assertNotIn("别群", prompt)
+        self.assertNotIn("回声10", prompt)
         model.assert_awaited_once()
 
     async def test_reply_tool_results_share_a_bounded_temporary_block(self) -> None:

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
+import asyncio
 import json
 import numpy as np
 import sqlite3
@@ -15,7 +16,8 @@ from maibot.astrbot_compat.core.planner_tools import PlannerTurn
 from maibot.astrbot_compat.utils import MESSAGE_ID_PREFIX, PlannerTraceStore
 from maibot.main import MaiBot
 from maibot.src.chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
-from maibot.src.chat.replyer.expression_vector_index import ExpressionVectorIndex
+from maibot.src.chat.replyer import expression_vector_index as index_module
+from maibot.src.chat.replyer.expression_vector_index import IndexedExpression, l2_normalize
 from maibot.src.common.data_models.message_component_data_model import MessageSequence
 from maibot.src.config.config import global_config
 from maibot.src.learners.expression_learner import ExpressionLearner
@@ -23,6 +25,8 @@ from maibot.src.learners.jargon_learner import JargonLearner
 from maibot.src.maisaka.context.image_attachment import resolve_context_image
 from maibot.src.maisaka.context.planner_history import planner_history
 from maibot.src.maisaka.chat_loop_service import build_decision_context
+from maibot.src.services.embedding_service import EmbeddingService
+from maibot.src.services.expression_vector_service import ExpressionVectorService
 from maibot.src.services.memory_flow_service import PersonFactWritebackService
 from maibot.src.storage import MemoryStore
 
@@ -32,6 +36,16 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.store = MemoryStore(self.root / "features.db")
         self.addCleanup(self.store.close)
+        self.provider = MagicMock(provider_config={"id": "test", "embedding_model": "first"})
+        self.provider.get_dim.return_value = 2
+        self.provider.get_embeddings = AsyncMock(side_effect=lambda texts: [[1., 0.] for _ in texts])
+        context = MagicMock()
+        context.get_all_embedding_providers.return_value = [self.provider]
+        self.embedding = EmbeddingService(context, "test")
+        self.service = ExpressionVectorService(self.store, self.embedding)
+        self.addAsyncCleanup(self.service.stop)
+        self.enterContext(patch.object(index_module, "HISTORY_BACKFILL_MAX_INTERVAL_SECONDS", 0.0))
+        self.enterContext(patch.object(index_module, "HISTORY_BACKFILL_MIN_INTERVAL_SECONDS", 0.0))
 
     def test_jargon_local_global_and_revocation(self) -> None:
         for chat, meaning in (("A", "橙子"), ("B", "苹果")):
@@ -51,15 +65,19 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
 
     async def test_select_review_and_self_exclusion(self) -> None:
         model = AsyncMock(return_value='{"selected_ids":[1,1,2,99]}')
-        learner = ExpressionLearner(self.store, model)
-        embed = AsyncMock(side_effect=lambda texts: [[1., 0.] for _ in texts])
+        learner = ExpressionLearner(self.store, model, self.service)
         for chat in ("A", "B"):
             self.store.upsert_expression(chat, "告别", "下次聊")
+        for i in range(9):
+            self.store.upsert_expression("A", "告别", f"下次聊{i}")
         pool = self.store.list_expressions("A") + self.store.list_expressions("B")
+        self.enterContext(patch.object(global_config.expression, "use_vector_expression", True))
+        self.service.start(self.embedding)
+        await self.service.index._history_backfill_task
         for _ in range(2):
-            selected = await learner.select_expressions("A", "再见", pool, embed, 3, model_name="test", dimension=2)
+            selected = await learner.select_expressions("A", "再见", pool, 3)
             self.assertEqual([item["id"] for item in selected], [1])
-        self.assertEqual(embed.await_count, 3)
+        self.assertEqual(self.provider.get_embeddings.await_count, 3 + len(pool) + 2)
         item = SessionMessage(session_id="A", message_id="m", message_info=MessageInfo(UserInfo("99", "自己")),
                               raw_message=MessageSequence([]).text("飞花"), is_bot=True)
         model.return_value = '[{"content":"飞花","id":"1"}]'
@@ -75,44 +93,112 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
         self.assertEqual((await learner.learn("A", [item], reflect=False)).written, 0)
 
     def test_expression_cluster_selection_limits_and_repeated_vectors(self) -> None:
-        texts = [str(i) for i in range(100)]
+        index = self.service.index
         vectors = np.random.default_rng(24).normal(size=(100, 32))
         vectors[20:55] = vectors[0]
-        first = ExpressionVectorIndex(texts, vectors)
-        second = ExpressionVectorIndex(texts, vectors)
-        np.testing.assert_array_equal(first.labels, second.labels)
-        self.assertEqual(len(set(first.labels)), 80)
-        selected = first.select_candidates(vectors[1], 120)
-        self.assertEqual(len(set(selected)), 50)
-        self.assertEqual(selected, second.select_candidates(vectors[1], 50))
-        self.assertEqual(first.select_candidates(vectors[1], 1), [1])
+        vectors = l2_normalize(vectors)
+        labels = index._run_kmeans(vectors, cluster_count=80)
+        np.testing.assert_array_equal(labels, index._run_kmeans(vectors, cluster_count=80))
+        self.assertEqual(len(set(labels)), 80)
+        candidates = [IndexedExpression(i, "情景", "风格", 1, "", "", "test", 32, int(label), i)
+                      for i, label in enumerate(labels)]
+        args = dict(indexed_candidates=candidates, profile_vectors=vectors, cluster_pool_size=16,
+                    profile_cluster_centers=index._build_cluster_centers_from_labels(vectors, labels, 80))
+        selected = index._score_indexed_candidates(query_embedding=vectors[1], candidate_pool_size=120, **args)
+        self.assertEqual(len({item["id"] for item in selected}), 50)
+        self.assertEqual(selected, index._score_indexed_candidates(query_embedding=vectors[1], candidate_pool_size=50, **args))
+        self.assertEqual(selected[0]["id"], 1)
         with self.assertRaisesRegex(ValueError, "维度"):
-            first.select_candidates([1., 0.], 2)
+            index._score_indexed_candidates(query_embedding=[1., 0.], candidate_pool_size=2, **args)
 
     async def test_expression_mmr_diversifies_selection_and_reuses_embeddings(self) -> None:
         model = AsyncMock(return_value='{"selected_ids":[2,1,3,4]}')
-        learner = ExpressionLearner(self.store, model)
+        learner = ExpressionLearner(self.store, model, self.service)
         for style in ("复读对方原句", "整句复读", "反问一句"):
             self.store.upsert_expression("A", "玩梗", style)
+        for i in range(7):
+            self.store.upsert_expression("A", "告别", f"再见{i}")
         pool = self.store.list_expressions("A")
         vectors = {
             "情景：玩梗\n风格：复读对方原句": [8., 6.], "情景：玩梗\n风格：整句复读": [7.9, 6.1],
             "情景：玩梗\n风格：反问一句": [7.6, -6.5], "情景：玩梗\n风格：接谐音梗": [0., 1.], "接梗": [1., 0.],
         }
-        embed = AsyncMock(side_effect=lambda texts: [vectors[text] for text in texts])
-        self.enterContext(patch.object(global_config.expression, "expression_vector_candidate_pool_size", 2))
-        chosen = await learner.select_expressions("A", "接梗", pool, embed, 3, model_name="first", dimension=2)
+        embed = self.provider.get_embeddings
+        embed.side_effect = lambda texts: [vectors.get(text, [-1., 0.]) for text in texts]
+        self.enterContext(patch.multiple(global_config.expression, expression_vector_candidate_pool_size=2,
+                                         use_vector_expression=True))
+        self.assertEqual(await learner.select_expressions("A", "接梗", pool, 3), [])
+        model.assert_not_awaited()
+        self.service.start(self.embedding)
+        await self.service.index._history_backfill_task
+        chosen = await learner.select_expressions("A", "接梗", pool, 3)
         self.assertEqual([item["id"] for item in chosen], [1, 3])
         prompt = model.await_args.kwargs["system_prompt"]
         self.assertIn("复读对方原句", prompt)
         self.assertIn("反问一句", prompt)
         self.assertNotIn("整句复读", prompt)
+        self.assertTrue(Path(self.service.index_path).is_file())
+        self.assertEqual(embed.await_count, 3 + 10 + 1)
+        await self.service.stop()
+        restarted = ExpressionVectorService(self.store, self.embedding)
+        self.addAsyncCleanup(restarted.stop)
+        embed.reset_mock()
+        restarted.start(self.embedding)
+        await restarted.index._history_backfill_task
+        self.assertEqual(embed.await_count, 3)
+        self.assertEqual(restarted.index.get_history_backfill_progress(index_path=restarted.index_path)["completed"], 10)
         self.store.upsert_expression("A", "玩梗", "接谐音梗")
-        pool = self.store.list_expressions("A")
-        await learner.select_expressions("A", "接梗", pool, embed, 3, model_name="first", dimension=2)
-        self.assertEqual(embed.await_args_list[2].args[0], ["情景：玩梗\n风格：接谐音梗"])
-        await learner.select_expressions("A", "接梗", pool, embed, 3, model_name="second", dimension=2)
-        self.assertEqual(len(embed.await_args_list[4].args[0]), 4)
+        restarted.index.ensure_history_backfill_task(index_path=restarted.index_path, force=True)
+        await restarted.index._history_backfill_task
+        embed.assert_awaited_with(["情景：玩梗\n风格：接谐音梗"])
+        self.assertEqual(embed.await_count, 4)
+        self.provider.provider_config["embedding_model"] = "second"
+        restarted.start(self.embedding)
+        await restarted.index._history_backfill_task
+        self.assertEqual(embed.await_count, 4 + 3 + 11)
+        spaces = await restarted.list_vector_spaces()
+        self.assertEqual(spaces["items"][0]["vector_count"], 11)
+        self.assertEqual((await restarted.delete_vector_space(spaces["target_space_id"]))["error"], "vector_space_in_use")
+
+    async def test_expression_backfill_isolates_failed_items_and_rechecks_deleted_rows(self) -> None:
+        self.enterContext(patch.object(global_config.expression, "use_vector_expression", True))
+        for i in range(12):
+            self.store.upsert_expression("A", "跟风", f"复读{i}")
+
+        async def embed(texts):
+            if texts == ["情景：跟风\n风格：复读0"]:
+                raise ValueError("测试单条失败")
+            if texts == ["情景：跟风\n风格：复读1"]:
+                self.store.delete_expressions([2])
+            return [[1., 0.]]
+
+        self.provider.get_embeddings.side_effect = embed
+        self.service.start(self.embedding)
+        await self.service.index._history_backfill_task
+        progress = self.service.index.get_history_backfill_progress(index_path=self.service.index_path)
+        self.assertEqual((progress["completed"], progress["total"]), (10, 11))
+        stored = json.loads(Path(self.service.index_path).read_text())
+        self.assertEqual({item["id"] for item in stored["expressions"]}, set(range(3, 13)))
+        self.assertEqual(stored["cluster_maintenance"]["state"], "STABLE")
+
+    async def test_expression_service_cancels_inflight_backfill(self) -> None:
+        self.enterContext(patch.object(global_config.expression, "use_vector_expression", True))
+        started = asyncio.Event()
+
+        async def embed(texts):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.provider.get_embeddings.side_effect = embed
+        self.service.start(self.embedding)
+        await asyncio.wait_for(started.wait(), 3)
+        task = self.service.index._history_backfill_task
+        self.service.start(self.embedding)
+        self.assertIs(self.service.index._history_backfill_task, task)
+        await self.service.stop()
+        self.assertTrue(task.cancelled())
+        self.assertIsNone(self.service.index._history_backfill_task)
+        self.assertFalse(Path(self.service.index_path).exists())
 
     async def test_expression_hooks_run_before_source_filter_and_ai_review(self) -> None:
         source = SessionMessage(
@@ -124,7 +210,8 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
             {"situation": "告别", "style": "使用拜拜", "id": "1"},
             {"situation": "告别", "style": "回聊", "id": "1"},
         ]))
-        learner = ExpressionLearner(self.store, model)
+        learner = ExpressionLearner(self.store, model, self.service)
+        self.enterContext(patch.object(global_config.expression, "use_vector_expression", True))
         after = AsyncMock(return_value=True)
         before = AsyncMock(side_effect=[False, True])
         self.store.hooks.listeners["expression.learn.after_extract"].append(after)
@@ -143,6 +230,7 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
         self.assertEqual((report.parsed, report.passed, report.rejected, report.written), (3, 2, 0, 1))
         self.assertEqual([item["style"] for item in self.store.get_recent_ai_review_logs("A")], ["回聊"])
         self.assertEqual([item["style"] for item in self.store.list_expressions("A")], ["回聊"])
+        self.assertEqual(self.service.index.get_history_backfill_progress(index_path=self.service.index_path)["completed"], 1)
 
         model.return_value = json.dumps([{"situation": "告别", "style": "超额", "id": "1"}] * 21)
         report = await learner.learn("A", [source])

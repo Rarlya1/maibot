@@ -2,9 +2,12 @@
 
 from astrbot.core.provider.provider import EmbeddingProvider
 from astrbot.core.star.context import Context
-from typing import List, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple, overload
+import asyncio
 import numpy as np
 
+from ..common.data_models.embedding_service_data_models import EmbeddingResult
+from ..common.embedding_identity import build_embedding_fingerprint
 from ..common.logger import get_logger
 
 logger = get_logger("embedding_service")
@@ -44,6 +47,12 @@ class EmbeddingService:
         return selected
 
     async def get_embeddings(self, texts: List[str], *, dimensions: Optional[int] = None) -> List[List[float]]:
+        vectors, _ = await self._request_embeddings(texts, dimensions=dimensions)
+        return vectors
+
+    async def _request_embeddings(
+        self, texts: List[str], *, dimensions: Optional[int] = None,
+    ) -> Tuple[List[List[float]], EmbeddingProvider]:
         candidates = self.candidates()
         if not candidates:
             raise RuntimeError("embedding 任务未配置模型")
@@ -66,7 +75,7 @@ class EmbeddingService:
                     raise ValueError(f"Embedding 返回维度 {matrix.shape[1]}，期望 {expected}")
                 if not np.all(np.isfinite(matrix)):
                     raise ValueError("Embedding 返回非有限值")
-                return vectors
+                return vectors, provider
             except Exception as exc:
                 provider_id = provider.provider_config["id"]
                 logger.warning(f"[MaiBot] 嵌入请求失败：{provider_id}: {exc}")
@@ -75,3 +84,115 @@ class EmbeddingService:
         if len(failures) == 1:
             raise failures[0]
         raise ExceptionGroup("所有候选嵌入请求失败", failures)
+
+    def resolve_embedding_model_fingerprint(
+        self, *, model_name: str, model_identifier: str, api_provider: str, dimension: int,
+    ) -> Dict[str, Any]:
+        """按实际命中的宿主 Provider 生成表达向量空间身份。"""
+        providers = {item.provider_config["id"]: item for item in self.candidates()}
+        config = providers[api_provider].provider_config
+        return build_embedding_fingerprint(
+            model=model_name, provider=api_provider, model_identifier=model_identifier,
+            base_url=str(config.get("api_base") or config.get("base_url") or ""), dimension=dimension,
+            dimension_request_mode="provider", extra_params=config.get("extra_params", {}),
+        )
+
+    async def embed_text(self, embedding_input: str, *, session_id: str = "") -> EmbeddingResult:
+        """保留实际返回向量的模型和 Provider 身份，供索引逐项校验。"""
+        vectors, provider = await self._request_embeddings([embedding_input])
+        name = self.model_name(provider)
+        return EmbeddingResult(
+            embedding=vectors[0], model_name=name, model_identifier=name, api_provider=provider.provider_config["id"],
+        )
+
+    @overload
+    async def embed_texts(
+        self,
+        embedding_inputs: List[str],
+        max_concurrent: int | None = None,
+        *,
+        session_id: str = "",
+        return_exceptions: Literal[False] = False,
+    ) -> List[EmbeddingResult]: ...
+
+    @overload
+    async def embed_texts(
+        self,
+        embedding_inputs: List[str],
+        max_concurrent: int | None = None,
+        *,
+        session_id: str = "",
+        return_exceptions: Literal[True],
+    ) -> List[EmbeddingResult | BaseException]: ...
+
+    async def embed_texts(
+        self,
+        embedding_inputs: List[str],
+        max_concurrent: int | None = None,
+        *,
+        session_id: str = "",
+        return_exceptions: bool = False,
+    ) -> List[EmbeddingResult | BaseException]:
+        """批量生成文本嵌入向量。
+
+        Args:
+            embedding_inputs: 待编码的文本列表。
+            max_concurrent: 最大并发数；未提供时按串行执行。
+            return_exceptions: 是否按输入位置返回单条异常，供允许局部失败的上层使用。
+
+        Returns:
+            List[EmbeddingResult | BaseException]: 与输入顺序一致的嵌入结果；
+                仅当 ``return_exceptions=True`` 时包含异常。
+        """
+        if not embedding_inputs:
+            return []
+
+        safe_max_concurrent = max(1, int(max_concurrent or 1))
+        if safe_max_concurrent == 1:
+            results: List[EmbeddingResult | BaseException] = []
+            for embedding_input in embedding_inputs:
+                try:
+                    results.append(await self.embed_text(embedding_input, session_id=session_id))
+                except Exception as exc:
+                    if not return_exceptions:
+                        raise
+                    results.append(exc)
+            return results
+
+        semaphore = asyncio.Semaphore(safe_max_concurrent)
+
+        async def _embed_one(index: int, embedding_input: str) -> tuple[int, EmbeddingResult]:
+            """执行单条嵌入并保留原始顺序索引。
+
+            Args:
+                index: 原始输入索引。
+                embedding_input: 待编码的文本内容。
+
+            Returns:
+                tuple[int, EmbeddingResult]: 输入索引与对应嵌入结果。
+            """
+            async with semaphore:
+                result = await self.embed_text(embedding_input, session_id=session_id)
+                return index, result
+
+        gathered_results = await asyncio.gather(
+            *[_embed_one(index, embedding_input) for index, embedding_input in enumerate(embedding_inputs)],
+            return_exceptions=return_exceptions,
+        )
+        if return_exceptions:
+            results: List[EmbeddingResult | BaseException] = []
+            for expected_index, gathered_result in enumerate(gathered_results):
+                if isinstance(gathered_result, BaseException):
+                    results.append(gathered_result)
+                    continue
+                result_index, result = gathered_result
+                if result_index != expected_index:
+                    raise RuntimeError(
+                        f"Embedding 批量结果顺序异常: expected={expected_index}, actual={result_index}"
+                    )
+                results.append(result)
+            return results
+
+        ordered_results = list(gathered_results)
+        ordered_results.sort(key=lambda item: item[0])
+        return [result for _, result in ordered_results]

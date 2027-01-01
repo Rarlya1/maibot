@@ -94,6 +94,8 @@ _ROUTES = (
     ("emoji/delete", "delete_emoji", ["POST"], "MaiBot emoji delete"),
     ("emoji/cleanup", "run_emoji_cleanup", ["POST"], "MaiBot emoji cleanup"),
     ("learning/expressions/reviews", "expression_reviews", ["GET"], "MaiBot expression reviews"),
+    ("learning/expressions/vector-spaces", "expression_vector_spaces", ["GET"], "MaiBot expression vector spaces"),
+    ("learning/expressions/vector-spaces/delete", "delete_expression_vector_space", ["POST"], "MaiBot delete expression space"),
     ("learning/expressions/reviews/<review_log_id>/approve", "approve_expression_review_log", ["POST"], "MaiBot restore expression"),
     ("learning/expressions/review/stats", "review_stats", ["GET"], "MaiBot review stats"),
     ("learning/expressions/review/list", "review_list", ["GET"], "MaiBot review list"),
@@ -447,6 +449,22 @@ class PageApi:
         try:
             result = await run_sync_work(self.plugin.feature_store.approve_expression_review_log, review_log_id)
         except ValueError as exc:
+            return error_response(str(exc))
+        if global_config.expression.use_vector_expression:
+            await self.plugin.expression_vector_service.sync_expressions([result["data"]])
+        return json_response(result)
+
+    async def expression_vector_spaces(self):
+        service = self.plugin.expression_vector_service
+        result = await service.list_vector_spaces()
+        result["progress"] = await run_sync_work(service.index.get_history_backfill_progress, index_path=service.index_path)
+        return json_response(result)
+
+    async def delete_expression_vector_space(self):
+        payload = await request.json(default={})
+        try:
+            result = await self.plugin.expression_vector_service.delete_vector_space(payload["space_id"])
+        except (KeyError, ValueError) as exc:
             return error_response(str(exc))
         return json_response(result)
 

@@ -397,6 +397,9 @@ class MaisakaHeartFlowChatting:
         收口 → 批次。与上游的差别在于 AstrBot 用事件而非消息对象，因此「是否
         跳过」的判断留在插件入口（`on_feature_message`）。
         """
+        if global_config.expression.use_vector_expression and self.host._embedding_provider() is not None:
+            service = self.host.expression_vector_service
+            service.index.ensure_history_backfill_task(index_path=service.index_path)
         is_private = event.is_private_chat()
         window = self._fixed_message_debouncer
         entry = self.host._new_entry(event)

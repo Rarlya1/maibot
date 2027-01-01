@@ -180,6 +180,7 @@ class MemoryStore:
 
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = db_path.resolve()
         self.hooks = FeatureHooks()
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)

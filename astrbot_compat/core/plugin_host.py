@@ -28,6 +28,7 @@ from ...src.maisaka.memory.heuristic_injector import HeuristicMemoryInjector
 from ...src.maisaka.reasoning_engine import Decider
 from ...src.maisaka.runtime import ChatRuntime
 from ...src.services.embedding_service import EmbeddingService
+from ...src.services.expression_vector_service import ExpressionVectorService
 from ...src.services.memory_flow_service import ChatSummaryWritebackService, ImageMemoryWritebackService
 from ...src.services.memory_service import MemoryService
 from ...src.storage import MemoryStore as FeatureStore
@@ -68,6 +69,7 @@ class PluginHost:
             # 早期版本用 .sqlite3 后缀，与其他库的 .db 不一致；改名保留原数据。
             legacy_feature_db.replace(feature_db)
         self.feature_store = FeatureStore(feature_db)
+        self.expression_vector_service: Optional[ExpressionVectorService] = None
         self.memory_service = MemoryService(self)
         self.memory_flow = ChatSummaryWritebackService(self.memory_service)
         # 表达与黑话各自一条素材缓冲：上游是两个独立 learner，各自攒够
@@ -180,9 +182,14 @@ class PluginHost:
             candidate_limit=IMAGE_CANDIDATE_LIMIT,
             similarity_threshold=IMAGE_SIMILARITY_THRESHOLD,
         )
+        if self.expression_vector_service is None:
+            self.expression_vector_service = ExpressionVectorService(self.feature_store, self.embedding_service)
+        else:
+            self.expression_vector_service.start(self.embedding_service)
         self.expression_learner = ExpressionLearner(
             self.feature_store,
             self._learn_complete,
+            self.expression_vector_service,
         )
         self.jargon_learner = JargonLearner(self.feature_store, self._learn_complete)
         if self.emoji_manager is None:
@@ -434,6 +441,7 @@ class PluginHost:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self.expression_vector_service.stop()
         self.memory_tools.unregister()
         # 图片描述的后台构建与派生的记忆同步都在管理器里，先等它们收尾再关库。
         await self.image_writeback.shutdown()

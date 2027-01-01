@@ -4,21 +4,19 @@
 LLM 边界适配到插件本地 `MemoryStore` 与 `provider`。
 """
 
-from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass
 from typing import Awaitable, Callable, List, Optional, Set, Tuple
 
 from ...astrbot_compat.adapters.learning import generate_response_with_context
 from ..chat.message_receive.message import SessionMessage
-from ..chat.replyer.expression_vector_index import ExpressionVectorIndex
-from ..common.async_work import run_sync_work
 from ..common.data_models.message_component_data_model import MessageSequence, TextComponent
 from ..common.llm_json import parse_llm_json
 from ..common.logger import get_logger
 from ..common.prompt_i18n import load_prompt
 from ..config.config import global_config
 from ..llm_models.payload_content.context_item import ContextItem, ContextItemBuilder, RoleType
+from ..services.expression_vector_service import ExpressionVectorService
 from ..storage import MemoryStore
 from .expression_style_utils import normalize_expression_style_for_learning
 from .expression_utils import (
@@ -54,10 +52,12 @@ class ExpressionReport:
 class ExpressionLearner:
     """表达方式的抽取、过滤、逐条自检与入库。"""
 
-    def __init__(self, store: MemoryStore, provider: Callable[..., Awaitable[str]]) -> None:
+    def __init__(
+        self, store: MemoryStore, provider: Callable[..., Awaitable[str]], vector_service: ExpressionVectorService,
+    ) -> None:
         self.store = store
         self.provider = provider
-        self._indexes: OrderedDict[Tuple[str, str, int], ExpressionVectorIndex] = OrderedDict()
+        self.vector_service = vector_service
         self.learning_status = "pending"
         self.learning_detail = ""
 
@@ -83,9 +83,7 @@ class ExpressionLearner:
         return learning_messages
 
     async def select_expressions(
-        self, session_id: str, query: str, candidates: List[dict],
-        embed: Callable[[List[str]], Awaitable[List[List[float]]]], count: int,
-        *, model_name: str, dimension: int,
+        self, session_id: str, query: str, candidates: List[dict], count: int,
     ) -> List[dict]:
         """聚类和 MMR 筛选后仅接受本会话候选编号，不允许筛选模型生成正文。"""
         candidates = [item for item in candidates if item["session_id"] == session_id]
@@ -93,25 +91,16 @@ class ExpressionLearner:
             return []
         if not await self.store.hooks.invoke("expression.select.before_select", session_id=session_id, query=query):
             return []
-        texts = [f"情景：{item['situation']}\n风格：{item['style']}" for item in candidates]
-        key = (session_id, model_name, dimension)
-        snapshot = self._indexes.get(key)
-        if snapshot is None or snapshot.texts != texts:
-            vectors = dict(zip(snapshot.texts, snapshot.vectors, strict=True)) if snapshot is not None else {}
-            missing = list(dict.fromkeys(text for text in texts if text not in vectors))
-            for start in range(0, len(missing), 16):
-                batch = missing[start:start + 16]
-                vectors.update(zip(batch, await embed(batch), strict=True))
-            snapshot = await run_sync_work(ExpressionVectorIndex, texts, [vectors[text] for text in texts])
-        self._indexes[key] = snapshot
-        self._indexes.move_to_end(key)
-        while len(self._indexes) > 1 and sum(len(item.texts) for item in self._indexes.values()) > 4096:
-            self._indexes.popitem(last=False)
-        query_vector, = await embed([query])
-        indices = await run_sync_work(
-            snapshot.select_candidates, query_vector, global_config.expression.expression_vector_candidate_pool_size,
+        matches = await self.vector_service.index.select_candidates(
+            index_path=self.vector_service.index_path, session_id=session_id, query_text=query,
+            scoped_candidates=candidates,
+            candidate_pool_size=global_config.expression.expression_vector_candidate_pool_size,
+            cluster_pool_size=16,
         )
-        candidates = [candidates[index] for index in indices]
+        if not matches:
+            return []
+        by_id = {item["id"]: item for item in candidates}
+        candidates = [by_id[match["id"]] for match in matches]
         candidate_lines = [
             f"{candidate['id']}: 情景={candidate['situation']} | 风格={candidate['style']}"
             for candidate in candidates
@@ -227,6 +216,7 @@ class ExpressionLearner:
 
         # 自检只影响 `modified_by`，不影响 `checked`。对齐上游 `modified_by` 可空枚举。
         modified_by = "ai" if reflect else None
+        written = set()
         for item in items:
             if not await self.store.hooks.invoke(
                 "expression.learn.before_upsert", session_id=learning_session_id, item=item
@@ -246,7 +236,13 @@ class ExpressionLearner:
             if created:
                 report.new += 1
             report.written += 1
+            written.add((item["situation"], item["style"]))
 
+        if written and global_config.expression.use_vector_expression:
+            await self.vector_service.sync_expressions([
+                row for row in self.store.list_expressions(learning_session_id)
+                if (row["situation"], row["style"]) in written
+            ])
         logger.info(
             f"[{learning_session_id}] 表达学习完成 候选={len(items)} 写入={report.written}"
         )

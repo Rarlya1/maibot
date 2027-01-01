@@ -312,7 +312,7 @@
       },
       "features_expression_use_vector_expression": {
         "description": "表达精细档",
-        "hint": "按语境和表达聚类召回，通过 MMR 降低相似表达同时入选的概率，再由学习模型选择示例。不会合并或删除表达。",
+        "hint": "首次开启会在后台为全部会话的表达建立持久化向量索引，包括未审核表达，会调用嵌入模型。回复时仅从当前会话符合审核条件的表达中召回，经聚类和 MMR 筛选后交给学习模型。",
         "type": "bool",
         "default": false
       },

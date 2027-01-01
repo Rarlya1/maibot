@@ -164,8 +164,7 @@ class ReplyEvents:
                 return []
             try:
                 chosen = await self.expression_learner.select_expressions(
-                    session_id, query, candidates, self.embedding_service.get_embeddings, global_config.expression.inject_count,
-                    model_name=self.embedding_service.model_name(provider), dimension=provider.get_dim(),
+                    session_id, query, candidates, global_config.expression.inject_count,
                 )
             except Exception as exc:
                 logger.warning(f"[MaiBot] 表达精细档选择失败: {exc}", exc_info=True)
