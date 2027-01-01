@@ -129,7 +129,7 @@ class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
 
     @filter.on_llm_request(priority=40)
     async def on_expression_llm_request(self, event: AstrMessageEvent, req):
-        """把抽到的表达方式挂成历史之后、本次用户消息之前的最后一条 user 上下文。
+        """在历史和批次消息之后、本次用户消息之前，依次插入临时记忆参考与表达方式。
 
         上游 `_build_messages()` 把 `_build_expression_habits_block()` 的成果作为
         独立的 `RoleType.User` 上下文插入：system → 历史 → 表达 → 临时风格 →
@@ -141,20 +141,17 @@ class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
         `on_feature_llm_request`（60）完成，这里只取结果，保证同一轮回复多次
         请求看到的是同一批表达。
         """
-        expressions = list(event.get_extra("planner_expressions") or [])
-        if not expressions:
-            return
-        # 措辞与上游 `_build_expression_habits_block()` 逐字一致：这是「可以
-        # 视情况自由使用」的句式参考，不是必须照说的模板。
-        lines = [
-            f'- 当"{item["situation"]}"时，可以用"{item["style"]}"来表达。'
-            for item in expressions
-        ]
-        block = "你可以视情况自由使用以下句式：\n" + "\n".join(lines)
-        req.contexts = [
-            *(req.contexts or []),
-            {"role": "user", "content": block, "_no_save": True},
-        ]
+        references = list(event.get_extra("maibot_reply_references", ()))
+        if expressions := event.get_extra("planner_expressions"):
+            # 措辞与上游 `_build_expression_habits_block()` 逐字一致：这是「可以
+            # 视情况自由使用」的句式参考，不是必须照说的模板。
+            lines = [f'- 当"{item["situation"]}"时，可以用"{item["style"]}"来表达。' for item in expressions]
+            references.append("你可以视情况自由使用以下句式：\n" + "\n".join(lines))
+        if references:
+            req.contexts = [
+                *(req.contexts or []),
+                *({"role": "user", "content": text.strip(), "_no_save": True} for text in references if text.strip()),
+            ]
 
     @filter.on_llm_response(priority=90)
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse) -> None:

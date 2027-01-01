@@ -2,7 +2,7 @@ from astrbot.api.event import ResultContentType
 from astrbot.api.message_components import At, Forward, Image, Node, Nodes, Plain, Reply
 from astrbot.api.star import StarTools
 from astrbot.core.agent.events import TurnStatus
-from astrbot.core.agent.message import Message, dump_messages
+from astrbot.core.agent.message import Message, dump_messages, load_messages
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.db.conversation import persistent_messages
 from astrbot.core.message.message_event_result import MessageEventResult
@@ -1484,6 +1484,48 @@ class FollowupTest(IsolatedAsyncioTestCase):
         state = self.plugin.handover.state_of(self.event)
         self.assertNotIn("reply_tool_results", state)
         self.assertGreater(state["tool_result_chars"], 0)
+
+    async def test_reply_references_are_temporary_after_batch_before_current_message(self) -> None:
+        batch = [
+            {
+                "message_id": mid,
+                "sender_id": "A",
+                "sender": "甲",
+                "text": text,
+                "unrecognized_images": [],
+                "blocks": [{"type": "text", "text": text}],
+            }
+            for mid, text in (("2", "上一条原话"), ("3", "当前原话"))
+        ]
+        self.runtime.prepare_reply(self.event, {REASON: "回答问题"}, batch[-1], batch, 0)
+        references = ["黑话释义", "启发式记忆", "历史记忆", "人物画像", "图片记忆"]
+        self.enterContext(patch.object(self.engine, "_build_planner_injected_user_messages", return_value=references))
+        self.event.set_extra("planner_expressions", [])
+        req = ProviderRequest(system_prompt="原有人格", contexts=list(self.history))
+        await self.plugin.on_feature_llm_request(self.event, req)
+        await self.plugin.on_llm_request(self.event, req)
+        await self.plugin.on_expression_llm_request(self.event, req)
+        self.assertIn("原有人格", req.system_prompt)
+        for text in references:
+            self.assertNotIn(text, req.system_prompt)
+        self.assertEqual(req.contexts[len(self.history)]["content"], batch[0]["blocks"])
+        self.assertEqual(
+            req.contexts[len(self.history) + 1 :],
+            [{"role": "user", "content": text, "_no_save": True} for text in references],
+        )
+        messages = load_messages(req.contexts)
+        messages.append(Message.model_validate(await req.assemble_context()))
+        messages.append(Message(role="assistant", content="真实回复"))
+        saved = persistent_messages(dump_messages(messages, include_temporary=True))
+        self.assertEqual(
+            saved,
+            [
+                *self.history,
+                {"role": "user", "content": batch[0]["blocks"]},
+                {"role": "user", "content": batch[1]["blocks"]},
+                {"role": "assistant", "content": "真实回复"},
+            ],
+        )
 
     async def test_reply_tool_results_share_a_bounded_temporary_block(self) -> None:
         decision = {REASON: "核对时间", "reply_tool_results": [(f"工具{i}", f"结果{i}：" + "文" * 8000) for i in range(4)]}

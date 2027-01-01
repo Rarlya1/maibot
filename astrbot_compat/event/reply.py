@@ -81,10 +81,15 @@ class ReplyEvents:
                 "连续几条都带 @ 会显得刻意。"
             )
         batch = state["batch"] if state else []
-        blocks.extend(await self.decider._build_planner_injected_user_messages(
-            event, batch, req.contexts or [], selected=selected, for_reply=True,
+        references = await self.decider._build_planner_injected_user_messages(
+            event,
+            batch,
+            req.contexts or [],
+            selected=selected,
+            for_reply=True,
             existing_jargon_contents=extract_jargon_reference_contents(req.system_prompt.split("\n\n")),
-        ))
+        )
+        event.set_extra("maibot_reply_references", references)
 
         if self.learning_scope.use_enabled("expression", session_id) and event.get_extra("planner_expressions") is None:
             # 意图只用于挑选示例，正文仍由宿主生成。工具循环内沿用第一次选择。
