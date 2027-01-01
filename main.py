@@ -213,6 +213,20 @@ class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
         if sender := event.get_extra("planner_onebot_sender"):
             sender.detach()
 
+        # 内置 Agent 在收尾后把失败提示也包装成 LLM_RESULT，第三方 Runner 则有独立的错误类型。
+        state = self.handover.state_of(event)
+        if state and result is not None and (
+            result.result_content_type == ResultContentType.AGENT_RUNNER_ERROR
+            or (result.is_llm_result() and state.get("agent_failed"))
+        ):
+            result.chain.clear()
+            event.stop_event()
+            if trace_id := event.get_extra("maibot_trace_id"):
+                await asyncio.to_thread(
+                    self._record_host_stage, trace_id, event.unified_msg_origin, "AstrBot 回复失败",
+                    {"text": "模型调用失败，未发送正文和附件。"},
+                )
+
     @filter.on_decorating_result(priority=80)
     async def on_split_reply(self, event: AstrMessageEvent):
         """处理回复正文，拆出的部分在首条发出后按间隔补发。
@@ -279,7 +293,10 @@ class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
     async def on_agent_done(self, event: AstrMessageEvent, run_context, response):
         """发送钩子与 Agent 收尾顺序不固定；任一失败都不能继续思考。"""
         state = self.handover.state_of(event)
-        if state and state["batch"] and run_context.run_end_reason == "completed" and response is not None:
+        if not state:
+            return
+        state["agent_failed"] = run_context.run_end_reason == "error"
+        if state["batch"] and run_context.run_end_reason == "completed" and response is not None:
             state["completed"] = True
             self.runtime_of(event.unified_msg_origin).schedule_followup(event, state)
 

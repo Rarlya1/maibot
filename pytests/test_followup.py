@@ -1,9 +1,10 @@
 from astrbot.api.event import ResultContentType
 from astrbot.api.message_components import At, Forward, Image, Node, Nodes, Plain, Reply
 from astrbot.api.star import StarTools
-from astrbot.core.agent.events import TurnStatus
+from astrbot.core.agent.events import RuntimeErrorInfo, TurnFinished, TurnResult, TurnStatus
 from astrbot.core.agent.message import Message, dump_messages, load_messages
 from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.agent_output import present_turn
 from astrbot.core.db.conversation import persistent_messages
 from astrbot.core.message.message_event_result import MessageEventResult
 from astrbot.core.pipeline.respond.stage import RespondStage
@@ -1668,6 +1669,60 @@ class FollowupTest(IsolatedAsyncioTestCase):
         self.event.set_result(MessageEventResult(chain=[Plain("异常")], result_content_type=ResultContentType.LLM_RESULT))
         await self.plugin.on_after_message_sent(self.event)
         self.assertIsNone(self.runtime.followup_task)
+
+    async def test_host_provider_error_is_silent_before_split_and_send(self) -> None:
+        entry = {"message_id": "1", "text": "问题"}
+        decision = {REPLY_PICS: ["one"], REPLY_MENTIONS: [("42", "甲")], "after_reply": "continue"}
+        self.runtime.prepare_reply(self.event, decision, entry, [entry], 0)
+        detail = "All chat models failed: APIConnectionError: Connection error."
+        await self.plugin.on_agent_done(self.event, SimpleNamespace(run_end_reason="error"), LLMResponse("err", detail))
+        failed = TurnResult(status=TurnStatus.FAILED, error=RuntimeErrorInfo(code="provider_error", message=detail))
+        turn = MagicMock()
+        turn.input.event = self.event
+        turn.events.return_value.__aiter__.return_value = [SimpleNamespace(payload=TurnFinished(result=failed))]
+        chains = [chain async for chain in present_turn(turn, streaming=False)]
+        self.assertEqual(len(chains), 1)
+        self.assertIn(detail, chains[0].chain[0].text)
+        self.event.set_result(MessageEventResult(chain=chains[0].chain, result_content_type=ResultContentType.LLM_RESULT))
+        send = self.enterContext(patch.object(self.event, "send", new=AsyncMock()))
+        split = self.enterContext(patch.object(self.plugin, "_split_reply"))
+        self.enterContext(patch.object(global_config.response_post_process, "enable_response_post_process", True))
+        await self.plugin.on_feature_decorating_result(self.event)
+        await self.plugin.on_split_reply(self.event)
+        await self.plugin.on_decorating_result(self.event)
+        stage = RespondStage()
+        stage.platform_settings = {}
+        stage.enable_seg = False
+        with patch("astrbot.core.pipeline.respond.stage.call_event_hook") as hook:
+            await stage.process(self.event)
+            hook.assert_not_awaited()
+        split.assert_not_awaited()
+        send.assert_not_awaited()
+        self.assertFalse(self.event.get_extra("planner_reply_media"))
+        self.assertFalse(self.event.get_extra("planner_reply_recorded"))
+        self.assertIsNone(self.runtime.followup_task)
+
+    async def test_error_filter_uses_handover_and_status_not_message_text(self) -> None:
+        text = "LLM 响应错误: All chat models failed: APIConnectionError: Connection error."
+        self.event.set_result(MessageEventResult(
+            chain=[Plain(text)], result_content_type=ResultContentType.AGENT_RUNNER_ERROR,
+        ))
+        await self.plugin.on_feature_decorating_result(self.event)
+        self.assertEqual(self.event.get_result().chain, [Plain(text)])
+        entry = {"message_id": "1", "text": "这是什么意思"}
+        self.runtime.prepare_reply(self.event, {}, entry, [entry], 0)
+        await self.plugin.on_agent_done(
+            self.event, SimpleNamespace(run_end_reason="completed"), LLMResponse("assistant", text),
+        )
+        self.event.set_result(MessageEventResult(chain=[Plain(text)], result_content_type=ResultContentType.LLM_RESULT))
+        await self.plugin.on_feature_decorating_result(self.event)
+        self.assertEqual(self.event.get_result().chain, [Plain(text)])
+        self.event.set_result(MessageEventResult(
+            chain=[Plain("自定义错误提示")], result_content_type=ResultContentType.AGENT_RUNNER_ERROR,
+        ))
+        await self.plugin.on_feature_decorating_result(self.event)
+        self.assertFalse(self.event.get_result().chain)
+        self.assertTrue(self.event.is_stopped())
 
     async def test_explicit_emoji_uses_verified_binding_and_counts_only_delivery(self) -> None:
         manager = self.plugin.emoji_manager
