@@ -32,13 +32,13 @@ from ...astrbot_compat.utils import (
     REPLY_STYLE,
     SHOULD_REPLY,
     load_history,
-    record_send_result,
     save_entries,
 )
 from ...astrbot_compat.utils.persist import _anchor_of, _item_text
 from ..chat.debounce import MessageDebouncer
 from ..chat.debounce.message_adapter import get_message_shape
 from ..chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
+from ..chat.message_receive.uni_message_sender import UniversalMessageSender
 from ..common.data_models.message_component_data_model import MessageSequence, TextComponent
 from ..common.logger import get_logger
 from ..config.config import global_config
@@ -294,6 +294,7 @@ class MaisakaHeartFlowChatting:
 
     def __init__(self, host, session_id: str) -> None:
         self.host = host
+        self.message_sender = UniversalMessageSender(host)
         self.session_id = session_id
         self.log_prefix = f"[{session_id}]"
         self._quote_counter = ReplyQuoteCounter(session_id)
@@ -933,28 +934,16 @@ class MaisakaHeartFlowChatting:
 
     async def send_reply_item(self, event: AstrMessageEvent, message: MessageChain, delay: float) -> bool:
         """逐项发送回复，任一项失败后停止本批，不触发发送后续判。"""
-        if event.get_extra("planner_send_failed"):
-            return False
-        if delay > 0:
-            await asyncio.sleep(delay)
-        results = event.get_extra().setdefault("planner_send_results", [])
-        before = len(results)
-        if event.get_extra("agent_stop_requested"):
-            record_send_result(event, message, False)
-            return False
         try:
-            response = await event.send(message)
+            sent = await self.message_sender.send_message(event, message, delay)
         except Exception:
-            if len(results) == before:
-                record_send_result(event, message, False)
             logger.exception(f"[MaiBot] 发送回复分段或附件失败，session_id={self.session_id}")
             return False
-        if len(results) == before:
-            record_send_result(event, message, response)
-        if not results[-1]["success"]:
+        if not sent:
             return False
         # event.send() 不走 respond 主流程，补发的各段都要单独计入引用距离。
-        self.record_sent_message(event, message)
+        sent_message = self.record_sent_message(event, message)
+        await self.message_sender.store_sent_message(event, sent_message)
         return True
 
     def schedule_followup(self, event, state: dict) -> None:

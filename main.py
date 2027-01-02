@@ -57,7 +57,7 @@ class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
     @filter.event_message_type(filter.EventMessageType.ALL, priority=99999)
     @_track_inflight
     async def on_feature_message(self, event: AstrMessageEvent):
-        await self._handle_message(event)
+        await self.message_process(event)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=500)
     @_track_inflight
@@ -82,7 +82,7 @@ class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
         # 拼出的正文都非空，`is_skipped_message()` 对它们本来就返回 False。
         # （此前的例外建立在「`Face` 没有 `text`、拼出来是空串」这个旧缺陷上；
         # 占位补齐后例外成了恒真的死条件，留着会掩盖真正的空消息判定。）
-        if await is_skipped_message(event):
+        if event.get_extra("maibot_receive_aborted") is True or await is_skipped_message(event):
             return
 
         # 入口到此交给会话运行时：静默消费、防抖、批次、加锁、决策与落库都在
@@ -364,6 +364,7 @@ class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
         表情候选被逐个判失败、日志刷屏。这里重算一次，让派生状态与真实配置一致。
         """
         self.reload_settings()
+        await self.chat_manager.initialize()
         await self.memory_flow.start()
         await self.image_writeback.start()
         if self._emoji_maintenance_task is not None:

@@ -688,6 +688,13 @@
         "type": "bool",
         "default": true
       },
+      "memory_store_messages": {
+        "description": "保存收发消息原文",
+        "hint": "将符合记忆名单的普通入站消息、组件信息及有平台回执的回复文字保存到 MaiBot.db，用于同会话引用回查。与长期记忆、自动摘要独立，关闭后不删除已有记录。",
+        "type": "bool",
+        "default": false,
+        "advanced": true
+      },
       "memory_write_min_chars": {
         "description": "写入最小字数",
         "hint": "短于此字数的消息不计入自动摘要窗口。",

@@ -15,6 +15,7 @@ from . import Handover, PageApi, PluginSettings
 from ...src.A_memorix.core.runtime.memory_tools import MemoryTools
 from ...src.A_memorix.core.utils.memory_scope import MemoryScope
 from ...src.chat.image_system import ImageManager
+from ...src.chat.message_receive import ChatManager
 from ...src.chat.message_receive.message import SessionMessage
 from ...src.common.utils.utils_learning import LearningScope
 from ...src.common.utils.utils_message import MessageFilter
@@ -69,6 +70,7 @@ class PluginHost:
             # 早期版本用 .sqlite3 后缀，与其他库的 .db 不一致；改名保留原数据。
             legacy_feature_db.replace(feature_db)
         self.feature_store = FeatureStore(feature_db)
+        self.chat_manager = ChatManager()
         self.expression_vector_service: Optional[ExpressionVectorService] = None
         self.memory_service = MemoryService(self)
         self.memory_flow = ChatSummaryWritebackService(self.memory_service)
@@ -441,6 +443,7 @@ class PluginHost:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self.chat_manager.shutdown()
         await self.expression_vector_service.stop()
         self.memory_tools.unregister()
         # 图片描述的后台构建与派生的记忆同步都在管理器里，先等它们收尾再关库。

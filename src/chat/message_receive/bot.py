@@ -4,6 +4,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Plain, Record
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List
 import asyncio
@@ -19,7 +20,7 @@ from ....astrbot_compat.utils import expand_forward_components, fill_content
 from ...A_memorix.core.image.component_paths import iter_message_image_components
 from ...A_memorix.core.utils.summary_identity import observe_identity
 from ...common.async_work import run_sync_work
-from ...common.data_models.message_component_data_model import VoiceComponent
+from ...common.data_models.message_component_data_model import EmojiComponent, ImageComponent, ReplyComponent, VoiceComponent
 from ...config.config import global_config
 from ...learners.jargon_learner import _is_learnable_session_message
 from ...learners.learning_text import extract_learning_text
@@ -28,25 +29,54 @@ from ...maisaka.context.planner_messages import build_planner_user_prefix_from_s
 from ...maisaka.jargon_context_matcher import is_jargon_reference_text
 from ...person_info.person_info import Person
 from ...services.message_word_frequency_service import update_high_frequency_terms_from_context_messages
-from .message import SessionMessage
+from .message import SessionMessage, get_command_text
 
 
 class ChatBot:
-    async def _handle_message(self, event: AstrMessageEvent) -> None:
-        """收集特征并做入口过滤：自身消息、空/命令、屏蔽词都在这里挡掉。
+    async def handle_notice_message(self, message: SessionMessage) -> bool:
+        """处理通知类消息（戳一戳、撤回、禁言、入群退群等）。
 
-        对应上游 `bot.py` 的 `_handle_message()`：消息先过 `is_bot_self()`、
-        空正文与命令判定，再过 `check_ban_words()` / `check_ban_regex()`，
-        全部通过才 `chat_manager.register_message()`。此处同样只有这一道
-        过滤口，后续 `on_group_message`（priority=500）直接接力，不重复判断。
+        宿主适配器已完成通知渲染，仅通过 ``is_notify`` 区分通知与普通发言。
+
+        Args:
+            message: 当前通知消息（已由适配器设置 ``is_notify=True``）。
+
+        Returns:
+            bool: 当前消息是通知消息时返回 ``True``，否则返回 ``False``。
         """
-        session_id = event.unified_msg_origin
-        self.memory_scope.session_ids.add(session_id)
 
-        # 转发、引用和语音转写都不是发送者的顶层原话。
+        if not message.is_notify:
+            return False
+
+        additional_config = message.message_info.additional_config
+        if not isinstance(additional_config, dict):
+            return False
+
+        # 通知消息由适配器完整格式化，
+        # 此处仅做类型识别，具体文本由消息正常链路输出，避免重复日志。
+        return True
+
+    async def message_process(self, event: AstrMessageEvent) -> None:
+        """将 AstrBot 消息链转换为会话消息，保留平台时间与实际到达时间。"""
         message = to_session_message(event)
+        message.received_at = self._arrival_of(event) or time.time()
+        message.timestamp = datetime.fromtimestamp(float(event.message_obj.timestamp or message.received_at))
+        self.memory_scope.session_ids.add(message.session_id)
+        # 转发、引用和语音转写都不是发送者的顶层原话。
         learning_text = extract_learning_text(message.raw_message)
+        await self._receive_message(event, message, learning_text)
 
+    async def _invoke_message_hook(self, hook_name: str, message: SessionMessage, event: AstrMessageEvent) -> bool:
+        """命名 Hook 中止时仅退出 MaiBot，不拦截宿主或其他插件的处理。"""
+        if await self.feature_store.hooks.invoke(hook_name, message=message):
+            return True
+        logger.info(f"消息 {message.message_id} 在 {hook_name} 中止")
+        event.set_extra("maibot_receive_aborted", True)
+        return False
+
+    async def _receive_message(self, event: AstrMessageEvent, message: SessionMessage, learning_text: str) -> None:
+        """预处理、过滤和注册会话；宿主命令分发后由 on_group_message 接力。"""
+        session_id = message.session_id
         # 合并转发必须先展开：`get_message_str()` 对转发通常只给出占位（甚至
         # 空串），下面「空消息即丢弃」与屏蔽判断都会因此误判。上游
         # `process_forward_component()` 把节点内容展开成正文，本插件在入口把
@@ -62,22 +92,48 @@ class ChatBot:
                 source_chain if isinstance(source_chain, list) else event.get_messages(),
                 allowed=lambda uid: self.memory_scope.allowed(session_id, uid),
             )
-        text = (event.get_message_str() or "").strip() or compose_message_text(event)
+        for component in message.raw_message.components:
+            if isinstance(component, ReplyComponent):
+                message.reply_to = component.target_message_id
+            elif isinstance(component, ImageComponent):
+                message.is_picture = True
+            elif isinstance(component, EmojiComponent):
+                message.is_emoji = True
+        if not await self._invoke_message_hook("chat.receive.before_process", message, event):
+            return
+        is_notice = await self.handle_notice_message(message)
 
         # 语音消息必须转文字：语音组件转成正文只有 `[语音消息]` 占位，模型的
         # 决策与回复需要真实内容。判据按**组件**而不是正文是否为空——补上占位
         # 后正文不再是空串，若沿用 `not text` 判断，语音转写会整个失效。
         # 上游 `message.process()` 里先做语音转写，随后才用
         # `processed_plain_text` 走 `check_ban_words()`，顺序与此一致。
-        if global_config.voice.enable_asr and any(isinstance(item, Record) for item in event.get_messages()):
-            transcript = await self._transcribe_audio(event)
-            if transcript:
-                event.set_extra("planner_transcript", transcript)
-                for component in message.raw_message.components:
-                    if isinstance(component, VoiceComponent):
-                        component.content = transcript
-                        break
-                text = transcript
+        voices = [part for part in message.raw_message.components if isinstance(part, VoiceComponent)]
+        if voices and global_config.voice.enable_asr:
+            records = [part for part in event.get_messages() if isinstance(part, Record)]
+            for voice, record in zip(voices, records, strict=False):
+                try:
+                    path = await record.convert_to_file_path()
+                    if path:
+                        voice.source_path = Path(path)
+                        voice.content = ""
+                except Exception:
+                    logger.exception("[MaiBot] 读取语音文件失败")
+
+        await message.process(
+            host=self, enable_heavy_media_analysis=False,
+            enable_voice_transcription=global_config.voice.enable_asr,
+        )
+        transcript = "\n".join(voice.transcript for voice in voices if voice.transcript)
+        if transcript:
+            event.set_extra("planner_transcript", transcript)
+        text = transcript or (event.get_message_str() or "").strip() or compose_message_text(event)
+        if not text and message.is_picture:
+            text = message.processed_plain_text
+        if not message.processed_plain_text.strip() and not self.memory_config["memory_filter_enabled"]:
+            message.processed_plain_text = text
+        if not await self._invoke_message_hook("chat.receive.after_process", message, event):
+            return
 
         if global_config.emoji.steal_emoji:
             from astrbot.api.message_components import Image
@@ -93,7 +149,9 @@ class ChatBot:
         # 位于 `chat_manager.register_message()` 之前，命中直接 return，既不进
         # `_quote_counter`，也不进历史、记忆与学习。表情收集保留在它之前，
         # 因为上游 `message.process()` 同样早于屏蔽判断。
-        if self.message_filter.drop_reason(text):
+        if self.message_filter.drop_reason(text) or (
+            message.processed_plain_text != text and self.message_filter.drop_reason(message.processed_plain_text)
+        ):
             event.stop_event()
             return
 
@@ -107,18 +165,35 @@ class ChatBot:
             event.stop_event()
             return
 
+        if not text:
+            return
+        command_text = get_command_text(message) if text.startswith("@") else text
+        if await is_command_message(event, command_text):
+            message.is_command = True
+            event.set_extra("maibot_receive_aborted", True)
+            return
+
         # 宿主事件结束后无法重取原图。接收侧先落持久化任务，嵌入和写库由后台执行。
-        if self.image_memory_enabled and self.memory_scope.allowed(session_id, event.get_sender_id() or ""):
+        if not is_notice and self.image_memory_enabled and self.memory_scope.allowed(session_id, message.sender_id):
             image_memory_hashes: Dict[str, str] = {}
             await self._write_image_memory(event, image_memory_hashes)
             event.set_extra("maibot_image_memory_hashes", image_memory_hashes)
 
-        if not text or await is_command_message(event, text):
+        message.message_id = message.message_id or uuid.uuid4().hex
+        event.set_extra("maibot_session_message", message)
+        await self.chat_manager.get_or_create_session(message)
+        if is_notice:
             return
+        if (
+            self.memory_config["memory_store_messages"] and message.processed_plain_text
+            and self.memory_scope.allowed(session_id, message.sender_id)
+        ):
+            await run_sync_work(message.store_message_to_db)
+
         # 学习名单与黑名单只挡「收集素材」，不挡「使用已学内容」：不希望被学
         # 的人仍应看到机器人正常使用既有表达。
         if learning_text and event.get_sender_id() and self._learning_allowed(event, session_id):
-            material = replace(message, message_id=message.message_id or uuid.uuid4().hex, processed_plain_text=learning_text)
+            material = replace(message, processed_plain_text=learning_text)
             self._buffer_learning(session_id, material)
 
         if (
@@ -148,47 +223,17 @@ class ChatBot:
                     self.memory_flow.fact_writeback.evidence_window, session_id, message.message_id, message, learning_text,
                 )
                 event.set_extra("maibot_fact_text", learning_text)
-            message.platform = session_id
-            message.message_id = message.message_id or uuid.uuid4().hex
+            message = replace(message, platform=session_id)
             # 被过滤的转发和引用不能经展开后的宿主字符串重新进入摘要。
             message.processed_plain_text = (
                 learning_text if isinstance(source_chain, list) or self.memory_config["memory_filter_enabled"] else text
             )
-            message.received_at = float(event.message_obj.timestamp or time.time())
+            message.received_at = message.timestamp.timestamp()
             if self.image_memory_enabled:
                 message.image_paths = [
                     path for path, _ in iter_message_image_components(event.get_messages())
                 ]
             await self.memory_flow.enqueue(message)
-
-
-    async def _transcribe_audio(self, event) -> str:
-        """把消息里的语音转成文字，返回拼好的文本。
-
-        只在本插件自己拦截消息的路径上使用：`features_enable_asr` 打开时，
-        语音消息在这里先转文字，之后走与文本消息完全相同的判定与记忆流程。
-        AstrBot 核心的 STT 只在它的预处理阶段生效，而本插件会把消息从主流程
-        摘走，因此需要自己转一次。
-        """
-        parts: list[str] = []
-        for component in event.get_messages():
-            if not isinstance(component, Record):
-                continue
-            try:
-                path = await component.convert_to_file_path()
-                if not path:
-                    continue
-                provider = await self._stt_provider()
-                if provider is None:
-                    logger.warning("[MaiBot] 已开启语音转文字，但没有可用的语音模型")
-                    break
-                result = await provider.get_text(audio_url=path)
-                text = str(getattr(result, "text", "") or "").strip()
-                if text:
-                    parts.append(text)
-            except Exception as e:
-                logger.warning(f"[MaiBot] 语音转写失败: {e}")
-        return "\n".join(parts)
 
     async def _stt_provider(self):
         """取当前使用的语音转文字模型。"""
@@ -414,17 +459,23 @@ class ChatBot:
 
     def _new_entry(self, event: AstrMessageEvent) -> dict:
         """构造入口 entry。"""
-        message = to_session_message(event)
+        message = event.get_extra("maibot_session_message")
+        if isinstance(message, SessionMessage):
+            # Planner 按平台消息时间排列上下文，接收时刻只用于防抖与入站记录。
+            message = replace(message, received_at=message.timestamp.timestamp())
+        else:
+            message = to_session_message(event)
+            message.received_at = float(event.message_obj.timestamp)
+            message.processed_plain_text = event.get_message_str().strip()
         if not message.message_id:
             message.message_id = str(uuid.uuid4())
-        message.received_at = float(event.message_obj.timestamp)
-        message.processed_plain_text = event.get_message_str().strip()
-        message.message_info.additional_config = {
+        message.message_info.additional_config.update({
             "at_bot": event.is_at_or_wake_command,
             "is_mentioned": self._replied_me(event),
-        }
+        })
         return {
             "_session_message": message,
+            "is_notify": message.is_notify,
             "message_id": message.message_id,
             "planner_prefix": build_planner_user_prefix_from_session_message(message),
             "sender": message.message_info.user_info.user_nickname or "某人",

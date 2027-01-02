@@ -1,11 +1,7 @@
 """对齐上游 `src/common/database/database_model.py`：本插件用到的 ORM 模型。
 
-上游该文件有 580 行、27 个模型，其中 `Messages`、`ToolRecord`、
-`Statistics*`、`ChatSession` 等属于上游的聊天记录、统计与
-WebUI 领域，插件不落这些数据，因此不复制。
-
-这里只保留插件使用的模型，字段与上游逐项一致，便于与上游对照：
-
+- `chat_sessions` 平台会话、昵称、群名和活动时间。
+- `mai_messages` 按设置保存的入站消息及有平台回执的出站文字。
 - `images`     图片与表情包。上游把 image 与 emoji 同表，用 `image_type` 区分。
 - `binary_data` 二进制资源。插件暂不写入，保留模型使 `images` 的外键语义完整。
 - `expressions` 表达方式。
@@ -21,7 +17,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 
-from sqlalchemy import Column, DateTime, Enum as SQLEnum, Index, String, Text
+from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, Index, LargeBinary, String, Text
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
@@ -49,6 +45,79 @@ class ModifiedBy(str, Enum):
 class JargonCreatedBy(str, Enum):
     AI = "AI"
     MANUAL = "MANUAL"
+
+
+class Messages(DBModel, table=True):
+    __tablename__ = "mai_messages"  # type: ignore
+    __table_args__ = (
+        Index("ix_mai_messages_platform_message_id", "platform", "message_id"),
+        Index("uq_mai_messages_session_message", "platform", "session_id", "message_id", unique=True),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)  # 自增主键
+
+    # 消息元数据
+    message_id: str = Field(index=True, max_length=255)  # 消息id
+    timestamp: datetime = Field(sa_column=Column(DateTime))  # 上游消息时间，保留原始精度
+    received_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True, index=True))
+    # 主程序实际接收时间，保留微秒；旧消息与出站消息不补造接收时间。
+    platform: str = Field(index=True, max_length=100)  # 顶层平台字段
+    account_id: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 机器人账号归属
+    scope: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 路由作用域
+    # 消息发送者信息
+    user_id: str = Field(index=True, max_length=255)  # 发送者用户id
+    user_nickname: str = Field(index=True, max_length=255)  # 发送者昵称
+    user_cardname: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 发送者备注名
+    # 群聊信息（如果有）
+    group_id: Optional[str] = Field(index=True, default=None, max_length=255, nullable=True)  # 群组id
+    group_name: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 群组名称
+    # 被提及/at字段
+    is_mentioned: bool = Field(default=False)  # 被提及
+    is_at: bool = Field(default=False)  # 被at
+
+    # 消息内部元数据
+    session_id: str = Field(index=True, max_length=255)  # 聊天会话id
+    reply_to: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 回复的消息id
+    is_emoji: bool = Field(default=False)  # 是否为表情包消息
+    is_picture: bool = Field(default=False)  # 是否为图片消息
+    is_command: bool = Field(default=False)  # 是否为命令
+    is_notify: bool = Field(default=False)  # 是否为通知消息
+
+    # 消息内容
+    raw_content: bytes = Field(sa_column=Column(LargeBinary))  # msgpack后的原始消息内容
+    processed_plain_text: Optional[str] = Field(default=None)  # 平面化处理后的纯文本消息
+
+    # 其他配置
+    additional_config: Optional[str] = Field(default=None)  # 额外配置，JSON格式存储
+    reply_frequency: Optional[float] = Field(default=None, sa_column=Column(Float, nullable=True))
+    # 消息发生时当前会话的生效回复频率；无法解析时为空
+
+
+class ChatSession(DBModel, table=True):
+    """存储聊天会话的模型"""
+
+    __tablename__ = "chat_sessions"  # type: ignore
+
+    id: Optional[int] = Field(default=None, primary_key=True)  # 自增主键
+
+    session_id: str = Field(unique=True, index=True, max_length=255)  # 聊天会话ID
+
+    created_timestamp: datetime = Field(
+        default_factory=datetime.now, sa_column=Column(DateTime, index=True)
+    )  # 创建时间
+    last_active_timestamp: Optional[datetime] = Field(
+        default_factory=datetime.now, sa_column=Column(DateTime, index=True)
+    )  # 最后活跃时间
+
+    # 身份元数据
+    user_id: Optional[str] = Field(index=True, max_length=255, nullable=True)  # 用户ID
+    user_nickname: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 私聊用户昵称
+    user_cardname: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 私聊用户群名片/备注
+    group_id: Optional[str] = Field(index=True, default=None, max_length=255, nullable=True)  # 群组id
+    group_name: Optional[str] = Field(default=None, max_length=255, nullable=True)  # 群组名称
+    platform: str = Field(index=True, max_length=100)  # 会话所在平台
+    account_id: Optional[str] = Field(default=None, index=True, max_length=255, nullable=True)  # 平台账号 ID
+    scope: Optional[str] = Field(default=None, index=True, max_length=255, nullable=True)  # 路由作用域
 
 
 class Images(DBModel, table=True):

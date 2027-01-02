@@ -11,7 +11,7 @@
 """
 
 from astrbot.api.event import AstrMessageEvent
-from astrbot.api.message_components import At, Face, Forward, Image, Node, Nodes, Plain, Record, Reply
+from astrbot.api.message_components import At, Face, File, Forward, Image, Node, Nodes, Plain, Record, Reply
 from typing import Callable, List, Optional
 
 from ...src.chat.message_receive.message import (
@@ -24,6 +24,7 @@ from ...src.A_memorix.core.utils.summary_identity import MAX_NESTING_DEPTH
 from ...src.common.data_models.message_component_data_model import (
     AtComponent,
     EmojiComponent,
+    FileComponent,
     ForwardComponent,
     ForwardNodeComponent,
     ImageComponent,
@@ -105,6 +106,8 @@ def message_components(
             components.append(ImageComponent(binary_hash="", content="[图片]"))
         elif isinstance(component, Face):
             components.append(EmojiComponent(binary_hash="", content=component_text(component)))
+        elif isinstance(component, File):
+            components.append(FileComponent(name=component.name))
         elif isinstance(component, Record):
             components.append(VoiceComponent(binary_hash="", content="[语音消息]"))
     return components
@@ -126,11 +129,15 @@ def to_session_message(event: AstrMessageEvent, entry: Optional[dict] = None) ->
         nickname = str(sender.get("nickname") or nickname)
         if "card" in sender:
             cardname = str(sender["card"] or "")
+    account_id = str(event.get_self_id() or "").strip()
+    is_notify = isinstance(raw, dict) and raw.get("post_type") == "notice"
     return SessionMessage(
+        account_id=account_id,
+        is_notify=is_notify,
         message_id=entry["message_id"] if entry else str(event.message_obj.message_id or ""),
         platform=str(event.get_platform_name() or ""),
         session_id=event.unified_msg_origin,
-        bot_user_id=str(event.get_self_id()).strip(),
+        bot_user_id=account_id,
         message_info=MessageInfo(
             user_info=UserInfo(
                 user_id=entry["sender_id"] if entry else str(event.get_sender_id() or ""),

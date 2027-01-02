@@ -242,6 +242,9 @@ class PageApi:
             parts = parse_umo(umo)
             name = alias["display_name"]
             if not alias["user_alias"]:
+                if not alias["auto_name"] and (registered := self.plugin.chat_manager.get_session_name(umo)):
+                    names[umo] = registered
+                    continue
                 name = alias["auto_name"] or parts["session_id"]
                 if parts["message_type"] == "FriendMessage":
                     name = f"{name}的私聊"

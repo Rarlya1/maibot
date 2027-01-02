@@ -114,6 +114,7 @@ export const GROUP_RULES = [
     keys: [
       "memory_enabled",
       "memory_write_on_message",
+      "memory_store_messages",
       "memory_write_min_chars",
       "memory_persona_id",
       "memory_agent_tools_enabled",

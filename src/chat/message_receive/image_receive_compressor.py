@@ -1,10 +1,16 @@
-"""处理已由 AstrBot 展开转发、取得图片字节的入站消息。"""
-
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Literal
+
 import hashlib
 
+from ...common.data_models.message_component_data_model import (
+    EmojiComponent,
+    ForwardNodeComponent,
+    ImageComponent,
+    MessageSequence,
+    StandardMessageComponents,
+)
 from ...common.logger import get_logger
 from ...common.utils.utils_image import ImageUtils
 
@@ -33,7 +39,9 @@ class ReceivedImage:
     index: int
 
 
-def process_received_images_in_message(components: List[ReceivedImage]) -> ImageReceiveProcessReport:
+def process_received_images_in_message(
+    components: List[StandardMessageComponents] | List[ReceivedImage] | MessageSequence,
+) -> ImageReceiveProcessReport:
     """按视觉配置处理入站消息中的过大图片组件。"""
     from ...config.config import global_config
 
@@ -45,17 +53,63 @@ def process_received_images_in_message(components: List[ReceivedImage]) -> Image
     if max_image_size_bytes <= 0:
         return ImageReceiveProcessReport()
 
+    if isinstance(components, MessageSequence):
+        components = components.components
+
+    return _process_image_components(
+        components,
+        max_image_size_bytes,
+        visual_config.oversized_image_handle_method,
+    )
+
+
+def _process_image_components(
+    components: List[StandardMessageComponents] | List[ReceivedImage],
+    max_image_size_bytes: int,
+    handle_method: OversizedImageHandleMethod,
+) -> ImageReceiveProcessReport:
     report = ImageReceiveProcessReport()
-    retained_components: List[ReceivedImage] = []
+    retained_components: List[StandardMessageComponents | ReceivedImage] = []
     for component in components:
-        if _process_image_component(component, max_image_size_bytes, visual_config.oversized_image_handle_method, report):
+        if isinstance(component, (ImageComponent, EmojiComponent, ReceivedImage)):
+            if _process_image_component(component, max_image_size_bytes, handle_method, report):
+                retained_components.append(component)
+            continue
+        if isinstance(component, MessageSequence):
+            child_report = _process_image_components(
+                component.components,
+                max_image_size_bytes,
+                handle_method,
+            )
+            _merge_process_report(report, child_report)
             retained_components.append(component)
+            continue
+        if isinstance(component, ForwardNodeComponent):
+            for forward_component in component.forward_components:
+                child_components = forward_component.content
+                if isinstance(child_components, MessageSequence):
+                    child_components = child_components.components
+                child_report = _process_image_components(
+                    child_components,
+                    max_image_size_bytes,
+                    handle_method,
+                )
+                _merge_process_report(report, child_report)
+        retained_components.append(component)
     components[:] = retained_components
     return report
 
 
+def _merge_process_report(target: ImageReceiveProcessReport, source: ImageReceiveProcessReport) -> None:
+    target.compressed_count += source.compressed_count
+    target.discarded_count += source.discarded_count
+    target.original_bytes += source.original_bytes
+    target.compressed_bytes += source.compressed_bytes
+    target.discarded_bytes += source.discarded_bytes
+
+
 def _process_image_component(
-    component: ReceivedImage,
+    component: ImageComponent | EmojiComponent | ReceivedImage,
     max_image_size_bytes: int,
     handle_method: OversizedImageHandleMethod,
     report: ImageReceiveProcessReport,
@@ -64,7 +118,7 @@ def _process_image_component(
     if not image_bytes or len(image_bytes) <= max_image_size_bytes:
         return True
 
-    component_name = "图片"
+    component_name = _get_component_log_name(component)
     if handle_method == "discard":
         report.discarded_count += 1
         report.discarded_bytes += len(image_bytes)
@@ -78,8 +132,14 @@ def _process_image_component(
     raise ValueError(f"未知的过大图片处理方法: {handle_method}")
 
 
+def _get_component_log_name(component: ImageComponent | EmojiComponent | ReceivedImage) -> str:
+    if isinstance(component, EmojiComponent):
+        return "表情"
+    return "图片"
+
+
 def _compress_image_component(
-    component: ReceivedImage,
+    component: ImageComponent | EmojiComponent | ReceivedImage,
     image_bytes: bytes,
     max_image_size_bytes: int,
     report: ImageReceiveProcessReport,

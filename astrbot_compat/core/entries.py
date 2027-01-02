@@ -40,6 +40,8 @@ from ...src.chat.message_receive.image_processor import (
     DEFAULT_WAIT_TIMEOUT,
     process_image_message,
 )
+from ...src.chat.message_receive.message import SessionMessage
+from ...src.common.data_models.message_component_data_model import ReplyComponent
 from ...src.maisaka.context.history import build_prefixed_message_sequence
 from ...src.maisaka.context.planner_messages import build_planner_prefix
 
@@ -386,6 +388,12 @@ async def _append_quote_message(
             and part.text.endswith(tail)
         ):
             block = part.text[: -len(tail)].replace("[Image]", "[图片]")
+            if "[Empty Text]" in block and isinstance(message := event.get_extra("maibot_session_message"), SessionMessage):
+                for component in message.raw_message.components:
+                    if (isinstance(component, ReplyComponent) and component.target_message_id == str(quote.id)
+                            and component.target_message_content and component.target_message_sender_id):
+                        block = block.replace("[Empty Text]", component.target_message_content, 1)
+                        break
             if captions and "<image_content>" not in block:
                 block = f"{block}\n{captions}"
             part.text = f"{block}\n\n{MESSAGE_ID_PREFIX}{quote.id}{tail}"

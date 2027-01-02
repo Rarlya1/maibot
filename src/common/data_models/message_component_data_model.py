@@ -28,6 +28,8 @@ class BaseMessageComponentModel(ABC):
 
 
 class ByteComponent:
+    source_path: Optional[Path] = None
+
     def __init__(self, *, binary_hash: str, content: Optional[str] = None, binary_data: Optional[bytes] = None) -> None:
         self.content: str = content if content is not None else ""
         """处理后的内容"""
@@ -115,6 +117,8 @@ class EmojiComponent(BaseMessageComponentModel, ByteComponent):
 
 class VoiceComponent(BaseMessageComponentModel, ByteComponent):
     """语音组件，包含一个语音消息的二进制数据和一个唯一标识该语音消息的 hash 值"""
+
+    transcript: str = ""
 
     @property
     def format_name(self) -> str:

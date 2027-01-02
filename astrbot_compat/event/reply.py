@@ -262,7 +262,9 @@ class ReplyEvents:
             if not event.get_extra("planner_send_results"):
                 record_send_result(event, result)
             if not event.get_extra("planner_send_failed"):
-                event.set_extra("planner_head_message", runtime.record_sent_message(event, result))
+                head = runtime.record_sent_message(event, result)
+                event.set_extra("planner_head_message", head)
+                await runtime.message_sender.store_sent_message(event, head)
 
         rest = event.get_extra("planner_split_rest") or []
         tail = event.get_extra("planner_split_tail") or []
