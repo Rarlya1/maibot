@@ -4,6 +4,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.core.message.message_event_result import MessageEventResult
 from astrbot.core.provider.entities import ProviderRequest
+from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional
 import asyncio
@@ -263,8 +264,10 @@ class ReplyEvents:
                 record_send_result(event, result)
             if not event.get_extra("planner_send_failed"):
                 head = runtime.record_sent_message(event, result)
+                receipts = event.get_extra("planner_send_results")
                 event.set_extra("planner_head_message", head)
-                await runtime.message_sender.store_sent_message(event, head)
+                if len(receipts) == 1:
+                    await self.echo_message_process(receipts[0], message=head, event=event)
 
         rest = event.get_extra("planner_split_rest") or []
         tail = event.get_extra("planner_split_tail") or []
@@ -370,7 +373,7 @@ class ReplyEvents:
             and len(text) >= global_config.memory_tuning.write_min_chars
             and self.memory_scope.allowed(event.unified_msg_origin, event.get_sender_id() or "")
         ):
-            await self.memory_flow.enqueue(message)
+            await self.memory_flow.enqueue(replace(message, platform=event.unified_msg_origin))
         self._mark_reply_sent(event)
         if trace_id := event.get_extra("maibot_trace_id"):
             results = event.get_extra("planner_send_results", [])

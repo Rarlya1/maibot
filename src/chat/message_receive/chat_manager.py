@@ -1,7 +1,7 @@
 from collections import Counter
 from datetime import datetime
 from sqlmodel import select
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Union
 
 import asyncio
 import threading
@@ -102,30 +102,113 @@ class ChatManager:
         self.last_messages.clear()
         self.sessions.clear()
 
-    async def get_or_create_session(self, message: "SessionMessage") -> BotChatSession:
-        """以宿主已经分配的真实会话 ID 打开聊天流。"""
-        if not message.platform or not message.session_id:
+    async def get_or_create_session(
+        self,
+        platform: Union[str, "SessionMessage"],
+        user_id: str = "",
+        group_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        scope: Optional[str] = None,
+        *,
+        session_id: str = "",
+    ) -> BotChatSession:
+        """聊天与主动打开会话共用正式创建链路，数据库访问放在线程池。"""
+        message = None if isinstance(platform, str) else platform
+        if message is not None:
+            platform = message.platform
+            user_id = message.sender_id
+            group_info = message.message_info.group_info
+            group_id = group_info.group_id if group_info else None
+            account_id, scope = message.account_id, message.scope
+            session_id = message.session_id
+        if not platform or not session_id:
             raise ValueError("消息缺少平台或真实会话 ID")
-        return await run_sync_work(self.open_session, message)
 
-    def open_session(self, message: "SessionMessage") -> BotChatSession:
-        """串行完成查询、身份更新与创建，防止并发首条消息重复建档。"""
-        with self._session_creation_lock:
-            self.register_message(message)
-            return self._get_or_create_session(message)
+        def create() -> BotChatSession:
+            with self._session_creation_lock:
+                if message is not None:
+                    self.register_message(message)
+                return self._get_or_create_session(platform, user_id, group_id, account_id, scope, session_id=session_id)
 
-    def _get_or_create_session(self, message: "SessionMessage") -> BotChatSession:
-        """获取或创建会话；不从目标账号重新计算聊天流 ID。"""
-        platform = message.platform
-        user_id = message.message_info.user_info.user_id
-        group_info = message.message_info.group_info
-        group_id = group_info.group_id if group_info else None
-        account_id, scope = message.account_id, message.scope
-        session_id = message.session_id
-        if session := self.sessions.get(session_id):
+        return await run_sync_work(create)
+
+    async def open_session(
+        self,
+        *,
+        platform: str,
+        session_id: Optional[str] = None,
+        user_id: str = "",
+        group_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Tuple[BotChatSession, bool]:
+        """按目标打开真实会话；未指定归属时只接受唯一确定的账号与作用域。"""
+        platform = platform.strip()
+        if not platform or not (group_id or user_id):
+            raise ValueError("必须提供平台和会话目标")
+        account_id = self._normalize_route_value(account_id)
+        scope = self._normalize_route_value(scope)
+
+        def open_target() -> Tuple[BotChatSession, bool]:
+            with self._session_creation_lock:
+                existing = self.resolve_sessions_by_target(
+                    platform=platform, target_id=group_id or user_id,
+                    chat_type="group" if group_id else "private",
+                )
+                # 同一平台与目标可能属于多个机器人或宿主隔离会话。
+                candidates = [
+                    session for session in existing
+                    if (session_id is None or session.session_id == session_id)
+                    and (account_id is None or session.account_id == account_id)
+                    and (scope is None or session.scope == scope)
+                ]
+                if len(candidates) > 1:
+                    raise ValueError("目标存在多个聊天流，请明确指定 account_id 和 scope")
+                if candidates:
+                    candidates[0].update_active_time()
+                    return candidates[0], False
+
+                if not session_id:
+                    raise ValueError("新建聊天流必须提供 AstrBot 分配的真实会话 ID")
+                if self.get_existing_session_by_session_id(session_id) is not None:
+                    raise ValueError("会话 ID 已绑定到其他目标或账号")
+                session = self._get_or_create_session(
+                    platform, user_id, group_id, account_id, scope, session_id=session_id,
+                )
+                return session, True
+
+        return await run_sync_work(open_target)
+
+    def _get_or_create_session(
+        self,
+        platform: str,
+        user_id: str,
+        group_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        scope: Optional[str] = None,
+        *,
+        session_id: str,
+    ) -> BotChatSession:
+        """获取会话，如果不存在则创建一个新会话；一个封装方法。
+
+        Args:
+            platform: 平台
+            user_id: 用户ID
+            group_id: 群ID（如果是群聊）
+            account_id: 平台账号 ID
+            scope: 路由作用域
+            session_id: AstrBot 分配的真实会话 ID
+        Returns:
+            return (BotChatSession) 会话对象
+        Raises:
+            Exception: 获取或创建会话时发生错误
+        """
+        if session := self.get_session_by_session_id(session_id):
             route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
             session.update_active_time()
-            identity_changed = self._update_session_identity(session, message)
+            identity_changed = False
+            if session_id in self.last_messages:
+                identity_changed = self._update_session_identity(session, self.last_messages[session_id])
             if route_metadata_changed or identity_changed:
                 self._save_session(session)
             return session
@@ -136,10 +219,12 @@ class ChatManager:
                 statement = select(ChatSession).filter_by(session_id=session_id).limit(1)
                 if result := db_session.exec(statement).first():
                     session = BotChatSession.from_db_instance(result)
-                    route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
-                    session.set_context(message)
                     session.update_active_time()
-                    identity_changed = self._update_session_identity(session, message)
+                    route_metadata_changed = self._apply_route_metadata(session, account_id=account_id, scope=scope)
+                    identity_changed = False
+                    if session.session_id in self.last_messages:
+                        session.set_context(self.last_messages[session.session_id])
+                        identity_changed = self._update_session_identity(session, self.last_messages[session.session_id])
                     if route_metadata_changed or identity_changed:
                         result.account_id = session.account_id
                         result.scope = session.scope
@@ -164,18 +249,26 @@ class ChatManager:
             account_id=account_id,
             scope=scope,
         )
-        new_session.set_context(message)
-        self._update_session_identity(new_session, message)
+        if new_session.session_id in self.last_messages:
+            new_session.set_context(self.last_messages[new_session.session_id])
+            self._update_session_identity(new_session, self.last_messages[new_session.session_id])
         new_session.update_active_time()
         self._save_session(new_session)
         self.sessions[new_session.session_id] = new_session
         return new_session
 
     def register_message(self, message: "SessionMessage") -> None:
-        """登记当前会话的最近一条消息，供身份更新和上下文初始化使用。"""
-        self.last_messages[message.session_id] = message
-        if session := self.sessions.get(message.session_id):
-            session.set_context(message)
+        platform = message.platform
+        if not platform:
+            raise ValueError("消息缺少平台信息")
+        session_id = message.session_id
+        if not session_id:
+            raise ValueError("消息缺少真实会话 ID")
+        with self._session_creation_lock:
+            self.last_messages[session_id] = message
+            session = self.sessions.get(session_id)
+            if session is not None and self._update_session_identity(session, message):
+                self._save_session(session)
 
     @staticmethod
     def _normalize_identity_text(value: Optional[str]) -> Optional[str]:

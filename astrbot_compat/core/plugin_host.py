@@ -16,6 +16,7 @@ from ...src.A_memorix.core.runtime.memory_tools import MemoryTools
 from ...src.A_memorix.core.utils.memory_scope import MemoryScope
 from ...src.chat.image_system import ImageManager
 from ...src.chat.message_receive import ChatManager
+from ...src.chat.message_receive.bot import register_chat_hook_specs
 from ...src.chat.message_receive.message import SessionMessage
 from ...src.common.utils.utils_learning import LearningScope
 from ...src.common.utils.utils_message import MessageFilter
@@ -28,6 +29,7 @@ from ...src.learners.pending_learning_buffer import MAX_PENDING_LEARNING_MESSAGE
 from ...src.maisaka.memory.heuristic_injector import HeuristicMemoryInjector
 from ...src.maisaka.reasoning_engine import Decider
 from ...src.maisaka.runtime import ChatRuntime
+from ...src.plugin_runtime.component_query import ComponentQueryService
 from ...src.services.embedding_service import EmbeddingService
 from ...src.services.expression_vector_service import ExpressionVectorService
 from ...src.services.memory_flow_service import ChatSummaryWritebackService, ImageMemoryWritebackService
@@ -70,6 +72,8 @@ class PluginHost:
             # 早期版本用 .sqlite3 后缀，与其他库的 .db 不一致；改名保留原数据。
             legacy_feature_db.replace(feature_db)
         self.feature_store = FeatureStore(feature_db)
+        self.component_query_service = ComponentQueryService()
+        register_chat_hook_specs(self.feature_store.hooks)
         self.chat_manager = ChatManager()
         self.expression_vector_service: Optional[ExpressionVectorService] = None
         self.memory_service = MemoryService(self)

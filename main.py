@@ -18,6 +18,7 @@ import functools
 
 from .astrbot_compat.core import is_skipped_message
 from .astrbot_compat.core.plugin_host import PluginHost
+from .astrbot_compat.event.receive import ReceiveEvents
 from .astrbot_compat.event.reply import ReplyEvents
 from .astrbot_compat.utils import OneBotReplySender
 from .astrbot_compat.utils.persist import _anchor_of
@@ -51,7 +52,7 @@ def _track_inflight(handler):
 
 
 @register("maibot", "Rarlya", "MaiBot回复决策", "1.0.0")
-class MaiBot(PluginHost, ChatBot, ReplyEvents, Star):
+class MaiBot(PluginHost, ChatBot, ReceiveEvents, ReplyEvents, Star):
     terminate = PluginHost.terminate
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=99999)

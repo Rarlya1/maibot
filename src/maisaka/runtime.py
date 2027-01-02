@@ -8,7 +8,6 @@ wait、中断和裁切状态；插件主体只保留宿主能力与运行时工�
 """
 
 from astrbot.api.event import AstrMessageEvent, MessageChain
-from astrbot.api.message_components import Plain
 from astrbot.core.utils.session_lock import session_lock_manager
 from collections import deque
 from contextvars import Context as TaskContext
@@ -37,9 +36,8 @@ from ...astrbot_compat.utils import (
 from ...astrbot_compat.utils.persist import _anchor_of, _item_text
 from ..chat.debounce import MessageDebouncer
 from ..chat.debounce.message_adapter import get_message_shape
-from ..chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
+from ..chat.message_receive.message import SessionMessage
 from ..chat.message_receive.uni_message_sender import UniversalMessageSender
-from ..common.data_models.message_component_data_model import MessageSequence, TextComponent
 from ..common.logger import get_logger
 from ..config.config import global_config
 from ..core.tooling import ToolSpec
@@ -918,15 +916,9 @@ class MaisakaHeartFlowChatting:
         state["after_reply"] = decision.get("after_reply", "wait")
         state["wait_seconds"] = decision.get("wait_seconds")
 
-    def record_sent_message(self, event: AstrMessageEvent, chain: MessageChain) -> SessionMessage:
+    def record_sent_message(self, event: AstrMessageEvent, chain: MessageChain | SessionMessage) -> SessionMessage:
         """按实际发送顺序计数；出站使用内部编号，不能复用触发事件的入站编号。"""
-        texts = [TextComponent(part.text) for part in chain.chain if isinstance(part, Plain)]
-        message = SessionMessage(
-            message_id="sent:" + uuid.uuid4().hex, platform=self.session_id, session_id=self.session_id,
-            message_info=MessageInfo(UserInfo(str(event.get_self_id() or "bot"), global_config.bot.nickname)),
-            raw_message=MessageSequence(texts), processed_plain_text="".join(part.text for part in texts).strip(),
-            received_at=time.time(), is_bot=True,
-        )
+        message = chain if isinstance(chain, SessionMessage) else self.message_sender.prepare_message(event, chain)
         self._quote_counter.record(message)
         if self.scene.is_group:
             self.record_activity(is_bot=True)
@@ -935,15 +927,15 @@ class MaisakaHeartFlowChatting:
     async def send_reply_item(self, event: AstrMessageEvent, message: MessageChain, delay: float) -> bool:
         """逐项发送回复，任一项失败后停止本批，不触发发送后续判。"""
         try:
-            sent = await self.message_sender.send_message(event, message, delay)
+            sent_message = self.message_sender.prepare_message(event, message)
+            sent = await self.message_sender.send_message(sent_message, event=event, chain=message, delay=delay)
         except Exception:
             logger.exception(f"[MaiBot] 发送回复分段或附件失败，session_id={self.session_id}")
             return False
         if not sent:
             return False
         # event.send() 不走 respond 主流程，补发的各段都要单独计入引用距离。
-        sent_message = self.record_sent_message(event, message)
-        await self.message_sender.store_sent_message(event, sent_message)
+        self.record_sent_message(event, sent_message)
         return True
 
     def schedule_followup(self, event, state: dict) -> None:

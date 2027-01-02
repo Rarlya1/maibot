@@ -23,8 +23,8 @@
 | H13 | 图片记忆写回 | 持久化写回日志，失败时按消息 ID 重取组件 | 宿主没有原图历史。`image_writeback.sqlite3` 在同一事务保存任务和原图，成功后删除组件，保留任务键去重。 | 自动退避重试，重启恢复。记忆维护页可重试或清除失败任务。仅对成功暂存的原图有效。 |
 | H14 | 引用、转发与画像 | 递归展开引用与转发，画像回查 `PersonInfo` | `pending.sqlite3` 保存精简组件。先按会话、消息 ID 匹配同窗引用，再用平台附带正文；递归最多 5 层。`MaiBot.db` 的 `person_info` 按平台实例和用户 ID 绑定，以 JSON 数组保存键，按群保存名片。 | 不按昵称合并人物，不跨会话回查引用；不凭空恢复宿主未提供的正文和群名片。 |
 | H15 | 入站表情 | 表情组件可携带图片及语义描述 | 优先取 `Face` 名称或平台原始段描述，其次显示表情 ID。真实表情图片可使用表情库标签。 | 平台 ID 不参与图片哈希匹配；未判定为表情的普通图片走原识图流程。 |
-| H16 | 接收与聊天流 | `ChatBot`、`SessionMessage`、`ChatManager` 处理消息、注册聊天流 | `message_process` 从宿主事件取得平台时间和实际到达时间，复用 `unified_msg_origin`。`chat_sessions` 保存会话身份、名称与活跃时间，按实例加载和回收；宿主别名优先。 | 不另算路由 ID。接收前后 Hook 使用插件实例的 `FeatureHooks`，可中止但不改写宿主事件；命令与适配器生命周期仍由 AstrBot 处理。 |
-| H17 | 原文与回执 | `mai_messages` 保存消息序列，适配器上报最终 ID | `memory_store_messages` 默认关闭，独立于长期记忆与自动摘要。开启后按记忆名单保存普通入站组件、正文和有成功平台 ID 的出站文字，按平台、会话、消息 ID 去重。 | 不回填历史，不存媒体二进制；启用记忆过滤时不从旧原文解析引用。首段由宿主发送，`UniversalMessageSender` 处理补发、等待和失败短路，收发记录不重复进入摘要。 |
+| H16 | 接收与聊天流 | `ChatBot`、`SessionMessage`、`ChatManager` 处理消息、注册聊天流 | `message_process` 从宿主事件取得平台时间和实际到达时间，复用 `unified_msg_origin`。`chat_sessions` 保存会话身份、名称与活跃时间，按实例加载和回收；宿主别名优先。 | 不另算路由 ID。`receive_message` 在对应聊天流迁移期间等待。接收前后 Hook 可中止或改写插件消息副本。宿主命令、适配器启停、会话重置仍由 AstrBot 执行；命令前后 Hook 只作用于本实例显式注册的命令。 |
+| H17 | 原文与回执 | `mai_messages` 保存消息序列，适配器上报最终 ID | `memory_store_messages` 默认关闭，独立于长期记忆与自动摘要。开启后按记忆名单保存普通入站组件、正文和有成功平台 ID 的出站文字，按平台、会话、消息 ID 去重。 | 不回填历史，不存媒体二进制；启用记忆过滤时不从旧原文解析引用。首段由宿主发送，`UniversalMessageSender` 处理补发、引用、等待和失败短路。首段和补发通过 `echo_message_process` 关联本次唯一成功回执；不启动独立 WebUI 广播、maim_message 或 API Server。 |
 
 ## 二、插件策略与行为差异
 
@@ -42,7 +42,7 @@
 | P9 | 黑话候选来源 | `src/learners/jargon_learner.py` | 与上游一样不按 12 字或每批 30 条硬截断。插件另要求词条出现在指定行的用户原文中（忽略大小写），保留来源校验、单字过滤和去重 | 否 |
 | P10 | 黑话共享范围 | `src/storage/store.py` | 默认按会话隔离，支持显式共享组与管理员指定的全局释义。同名异义分开，不共享证据 | `features_jargon_groups`、词条全局标记 |
 | P11 | 学习 Hook | `src/common/feature_hooks.py` | 学习与表情扩展使用实例内异步回调，不加载上游插件运行时。`expression.learn.after_extract` 在来源过滤前接收含 `source_id` 的 `items`，超额批次传空列表；`expression.learn.before_upsert` 在逐条 AI 审核前接收 `item`，返回 False 跳过该条审核和写入。 | 否 |
-| P12 | 学习素材 | `src/chat/message_receive/bot.py`、`src/learners/` | 宿主收发时按会话攒批，不等待历史裁切。表达学习保留已发送的顶层文字作 SELF 语境；黑话在入队前排除自身发言、通知和黑话参考，按有效用户素材触发。学习请求与来源校验只使用原消息顶层文字。 | 否 |
+| P12 | 学习素材 | `astrbot_compat/event/receive.py`、`src/learners/` | 宿主收发时按会话攒批，不等待历史裁切。表达学习保留已发送的顶层文字作 SELF 语境；黑话在入队前排除自身发言、通知和黑话参考，按有效用户素材触发。学习请求与来源校验只使用原消息顶层文字。 | 否 |
 | P13 | 表达审核 | `src/storage/store.py` | 最近 2000 条 AI 自检与人工恢复事件存于 `expression_reviews`。复用上游列表/快速审核和日志恢复组件，恢复按原会话、情境与风格定位。 | 否 |
 | P14 | 表达精细档 | `src/learners/expression_learner.py`、`src/chat/replyer/expression_vector_index.py` | 移植上游全库持久化索引、探针标定、历史回填、增量维护、聚类和 MMR。`src/services/expression_vector_service.py` 按插件实例管理索引和配置通知，改读 `features.db` 的 `weight` 与宿主 Provider，存于插件数据目录 `expression_selection/`。精细档索引未就绪时不注入，不切换到随机抽样。 | `features_expression_use_vector_expression`，默认关闭 |
 | P15 | 表情标签与索引 | `src/emoji_system/semantic_match.py`、`emoji_manager.py`、`src/storage/store.py` | 新识别的表情沿用上游 `EmojiTags`：去空白、去重，每组最多 5 项，内容标签至少 1 项。上游单独使用 `emoji_semantic_index.sqlite3`，插件把标签和向量分别放在功能库的 `emojis`、`emoji_vectors`。`_index_emoji()` 和 `backfill_emoji_index()` 为已注册的无标签记录补打标签，按维度补算向量，模型或标签改变时丢弃在途旧向量。同一表情在索引期间多次编辑时，当前任务按最新标签再补算一次，不必等待定时维护。满额替换读取 `prompt_emoji_replace_prompt` | 不单设存储开关 |
@@ -71,7 +71,7 @@
 | P38 | 工具定义末尾加载 | `src/maisaka/builtin_tool/context.py`、`tool_search.py`、`reasoning_engine.py` | 与上游一样默认关闭。有待搜索目录时才临时附加 `user` 消息，不写入历史。默认回执列出名称与发现状态，下一轮将定义加入顶层 `tools` 并从目录移除。开启时完整定义仅在 JSON 回执内，搜索不改变目录或顶层声明；只允许调用已声明工具的模型可能重复搜索。宿主 `ToolSet` 仅在声明变化时重建 | `tool_search_tail_loading` |
 | P39 | 回复后处理和补发 | `src/chat/utils/`、`src/chat/message_receive/uni_message_sender.py`、`astrbot_compat/event/reply.py` | 沿用上游分段、原文映射和打字倍率。模型模式仅在长度或规则分段数超过阈值时调用学习模型。宿主发送首段，尾部组件只跟随最后一段，错字纠正与独立附件分开发送。 | `features_remove_bracket_content` 默认开启；`features_typing_speed` 默认 0，补发文本使用 `features_splitter_interval` |
 | P40 | Gemini 回复兼容 | `src/chat/replyer/gemini_output.py`、`main.py::on_llm_response` | 在宿主写入历史前处理 MaiBot 完整回复，与分段开关无关。AstrBot 响应钩子不提供原模型重试入口，无法提取正文时清空可见回复，不另选模型重试。已发送的流式片段无法撤回。 | `features_gemini_reply_compatibility` 默认关闭 |
-| P41 | 学习批次与异常 | `src/chat/message_receive/bot.py` | 表达与黑话只使用接收侧素材缓冲，按会话串行、跨会话共享信号量。与上游相同，拿到名额后先消费快照，失败的批次不自动重放。表达与黑话分别记录异常，不阻塞另一类学习或新到的达标批次。 | `features_expression_max_learners` |
+| P41 | 学习批次与异常 | `astrbot_compat/event/receive.py` | 表达与黑话只使用接收侧素材缓冲，按会话串行、跨会话共享信号量。与上游相同，拿到名额后先消费快照，失败的批次不自动重放。表达与黑话分别记录异常，不阻塞另一类学习或新到的达标批次。 | `features_expression_max_learners` |
 | P42 | Planner 的重试与静默 | `src/maisaka/reasoning_engine.py` | 空输出最多请求 3 次，间隔指数退避。快速反应取消整个请求任务，中断重试不占用内部轮次。插件在每次请求前重判静默，同一事件可复用参考内容。 | 快速反应仅适用于群聊 |
 | P43 | 共享组与嵌入 | `src/services/sharing_group_service.py`、`embedding_service.py` | 记忆相通组存入 `MaiBot.db`，旧配置按内容同步。只共享直接命中的组，保留黑话独立范围。嵌入按显式宿主 Provider 顺序同模型重试；维度请求由宿主模型页控制。 | `memory_shared_enabled`、`memory_shared_groups`、`memory_embedding_provider_ids` |
 

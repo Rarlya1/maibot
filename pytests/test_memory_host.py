@@ -259,7 +259,7 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
         components = [SimpleNamespace(type="image"), Plain("current")]
         event.get_messages.return_value = components
         hashes = {}
-        with patch("maibot.src.chat.message_receive.bot.read_image_bytes", return_value=image.getvalue()):
+        with patch("maibot.astrbot_compat.event.receive.read_image_bytes", return_value=image.getvalue()):
             await self.plugin._write_image_memory(event, hashes)
         self.assertEqual(hashes, {"0": result["content_hash"]})
         async with asyncio.timeout(5):

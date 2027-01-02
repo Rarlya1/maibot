@@ -13,6 +13,7 @@ warning 并跳过该条：MaiBot 会让启动失败，但插件不应因为一�
 加载不起来，而静默忽略又会让人以为配置生效了。
 """
 
+from typing import Optional, Tuple
 import re
 
 from ..logger import get_logger
@@ -89,22 +90,38 @@ class MessageFilter:
 
     # ========== 丢弃 ==========
 
-    def drop_reason(self, text: str) -> str:
-        """命中丢弃规则时返回原因，否则返回空串。
+    def check_ban_words(self, text: str) -> Tuple[bool, Optional[str]]:
+        """检查消息是否包含过滤词
 
-        原因只用于日志：被丢弃的消息不会进入批次，也不会落库，排查时只能靠
-        这一行说明「为什么这条消息没有任何反应」。
+        Args:
+            text: 待检查的文本
+
+        Returns:
+            是否包含过滤词以及命中的词
         """
-        text = (text or "").strip()
         if not text:
-            return ""
-        for word in _lines(self.config.get("features_ban_words")):
-            if word in text:
-                return f"命中屏蔽词「{word}」"
-        for pattern in self._ban_regex:
-            if pattern.search(text):
-                return f"命中屏蔽正则「{pattern.pattern}」"
-        return ""
+            return False, None
+        return next(
+            ((True, word) for word in _lines(self.config.get("features_ban_words")) if word in text),
+            (False, None),
+        )
+
+    def check_ban_regex(self, text: str) -> Tuple[bool, Optional[str]]:
+        """检查消息是否匹配过滤正则表达式
+
+        Args:
+            text: 待检查的文本
+
+        Returns:
+            是否匹配过滤正则以及命中的规则
+        """
+        # 检查text是否为None或空字符串
+        if not text:
+            return False, None
+        return next(
+            ((True, pattern.pattern) for pattern in self._ban_regex if pattern.search(text)),
+            (False, None),
+        )
 
     # ========== 关键词反应 ==========
 

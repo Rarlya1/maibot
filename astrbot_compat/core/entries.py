@@ -35,11 +35,11 @@ from ..utils import (
 from ..utils.persist import _anchor_of, image_content_blocks, quoted_target_of
 from ..event.message_adapter import compose_message_text, has_image_components
 from .commands import is_command_message
-from ...src.A_memorix.core.image.component_paths import iter_message_image_components
-from ...src.chat.message_receive.image_processor import (
+from ..event.image_processor import (
     DEFAULT_WAIT_TIMEOUT,
     process_image_message,
 )
+from ...src.A_memorix.core.image.component_paths import iter_message_image_components
 from ...src.chat.message_receive.message import SessionMessage
 from ...src.common.data_models.message_component_data_model import ReplyComponent
 from ...src.maisaka.context.history import build_prefixed_message_sequence
@@ -194,7 +194,7 @@ async def is_skipped_message(event) -> bool:
     """
     if has_image_components(event):
         return False
-    text = compose_message_text(event)
+    text = event.get_extra("maibot_processed_text") or compose_message_text(event)
     if not text:
         return True
     return await is_command_message(event, text)
@@ -427,6 +427,8 @@ async def prepare_entry(context, settings, event, entry: dict) -> None:
                 if has_image_components(event)
                 else transcript
             )
+        if processed_text := event.get_extra("maibot_processed_text"):
+            text = processed_text
         if not text or await is_command_message(event, text):
             entry["_skip"] = True
             return

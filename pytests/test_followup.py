@@ -42,7 +42,7 @@ from maibot.astrbot_compat.utils.forward import expand_forward_components
 from maibot.astrbot_compat.utils import PlannerTraceStore, REASON, REPLY_EMOJI, REPLY_MENTIONS, REPLY_PICS, SHOULD_REPLY
 from maibot.main import MaiBot
 from maibot.src.chat.image_system import image_cache_cleanup
-from maibot.src.chat.message_receive.image_processor import process_image_message
+from maibot.astrbot_compat.event.image_processor import process_image_message
 from maibot.src.chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
 from maibot.src.chat.message_receive.image_receive_compressor import ReceivedImage, process_received_images_in_message
 from maibot.src.common.data_models.message_component_data_model import AtComponent, MessageSequence
@@ -1064,7 +1064,7 @@ class FollowupTest(IsolatedAsyncioTestCase):
     async def test_image_timeout_leaves_recognition_running_and_backfills_once(self) -> None:
         image = Image(file="example.png")
         pending = SimpleNamespace(component=image, path="example.png", binary_hash="hash", binary_data=b"image")
-        module = "maibot.src.chat.message_receive.image_processor."
+        module = "maibot.astrbot_compat.event.image_processor."
         self.enterContext(patch(module + "_collect_images", return_value=[pending]))
         self.enterContext(patch(module + "compose_message_text", return_value="[图片]"))
         ready = asyncio.get_running_loop().create_future()

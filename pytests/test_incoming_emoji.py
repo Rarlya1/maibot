@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import hashlib
 
 from maibot.astrbot_compat.event.message_adapter import compose_message_text, face_text, raw_face_payloads
-from maibot.src.chat.message_receive.image_processor import process_face_message, process_image_message
+from maibot.astrbot_compat.event.image_processor import process_face_message, process_image_message
 from maibot.src.emoji_system.emoji_manager import EmojiManager
 from maibot.src.storage import MemoryStore
 

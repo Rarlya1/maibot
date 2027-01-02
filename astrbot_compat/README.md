@@ -140,6 +140,14 @@ runner 直连 provider，因此在本层转出同一异常类型并自行重试�
 
 `ReplyEvents._split_reply()` 调用 `process_llm_response_segments_async()`，只处理连续正文。宿主保留首段，`_send_remaining_segments()` 按 `plan_chunk_pace()` 补发。`_mark_reply_sent()` 在发送确认后才记录场景回复，引用计数与门控状态都归当前 `ChatRuntime`。入站在 `register_message()` 以 `SessionMessage` 登记，出站按首段、补发段的成功顺序登记；首段复用同一消息对象交给学习与记忆。
 
+### `event/receive.py`、`event/image_processor.py` — 宿主入站适配
+
+`ReceiveEvents` 展开转发、准备语音文件、暂存原图、收集表情、按名单攒学习批次，并构造 Planner entry。`image_processor.py` 负责从宿主取图和描述回填。迁移等待、Hook、过滤、会话登记和回执关联在 `src/chat/message_receive/bot.py`，不把宿主事件留在聊天流中。
+
+`plugin.feature_store.hooks.listeners` 的 `chat.receive.before_process` 与 `chat.receive.after_process` 回调顺序处理消息副本。回调可修改组件或处理后正文，返回 `False` 只中止 MaiBot。作者、路由和到达时间以入口为准。
+
+`plugin.component_query_service.commands` 只容纳显式注册的 `CommandInfo`，默认空、默认要求管理员。宿主命令优先且不二次执行。实例命令执行器接收 `message`、`plugin_config`、`matched_groups`，返回 `(success, response, intercept_message_level)`，自行处理回复。`chat.command.before_execute` 可中止或改写捕获组；`chat.command.after_execute` 可返回字典调整 `continue_process` 等结果字段。命令不参与学习、记忆及原文归档。
+
 ### `event/message_adapter.py` — 消息组件 → 可见文本
 
 上游处理的是自己的 `MessageSequence`；插件处理 AstrBot 的组件对象，函数集合是
@@ -148,7 +156,7 @@ runner 直连 provider，因此在本层转出同一异常类型并自行重试�
 | 符号 | 用途 | 调用处 |
 | --- | --- | --- |
 | `component_text()` | 把单个组件渲染成可见文本片段 | 同文件 `compose_message_text()` |
-| `is_image_component()` | 跨构造方式识别图片组件 | `src/chat/message_receive/image_processor.py`、`src/maisaka/builtin_tool/reply.py`、同文件 `image_refs_of()` 等 |
+| `is_image_component()` | 跨构造方式识别图片组件 | `astrbot_compat/event/image_processor.py`、`src/maisaka/builtin_tool/reply.py`、同文件 `image_refs_of()` 等 |
 | `has_image_components()` | 判断当前消息是否含图片 | `core/entries.py::prepare_entry()` |
 | `compose_message_text()` | 渲染整条消息链，图片位置放占位 | `core/entries.py`、`utils/person_view.py`、`utils/forward.py` |
 | `image_refs_of()` | 取组件的图片地址，不解析不加载 | `core/handover.py::inject()`、`utils/persist.py::image_content_blocks()` |
@@ -197,8 +205,8 @@ base64 交字节，宿主按**路径**装配，因此这里先落临时文件。
 
 | 符号 | 用途 | 调用处 |
 | --- | --- | --- |
-| `describe_image()` | 让指定 provider 描述一张图片，返回纯文本 | `src/chat/message_receive/image_processor.py` |
-| `is_vlm_configured()` | 判断 provider 是否可用作视觉模型 | `src/chat/message_receive/image_processor.py` |
+| `describe_image()` | 让指定 provider 描述一张图片，返回纯文本 | `astrbot_compat/event/image_processor.py` |
+| `is_vlm_configured()` | 判断 provider 是否可用作视觉模型 | `astrbot_compat/event/image_processor.py` |
 | `_TempFileTracker` | 只提供 `track_temporary_local_file()` 的调用上下文 | 内部 |
 | `_require_vision_provider()` | 取 provider，不满足条件时抛错 | 内部 |
 
@@ -246,7 +254,7 @@ base64 交字节，宿主按**路径**装配，因此这里先落临时文件。
 | `load_history()` / `text_history()` | 读取活动历史，去除图片块并保留占位或描述 | `core/history_compressor.py`、`core/handover.py` 等 |
 | `save_entries()` | 批量追加消息，返回写入的会话 ID | `ChatRuntime._save()` |
 | `replace_history()` | 核对来源会话、历史与版本后写入共享摘要和近期聊天 | `core/history_compressor.py::maintain_history()` |
-| `fill_content()` | 按会话和独立消息编号定位，向正文补写尚未出现的图片描述 | `src/chat/message_receive/bot.py::_fill_image_blocks()` |
+| `fill_content()` | 按会话和独立消息编号定位，向正文补写尚未出现的图片描述 | `event/receive.py::_fill_image_blocks()` |
 | `append_sent_image_blocks()` | 将已发送图片的文字描述或占位补到 assistant 消息 | `event/reply.py::_writer_of_sent_images()` |
 | `context_summary_text()` | 读取插件持久化的上下文摘要 | `core/history_compressor.py` 等 |
 | `image_content_blocks()` | 按核心组装流程为批内未识别图片生成临时图片块 | `core/handover.py::inject()` |
@@ -256,7 +264,7 @@ base64 交字节，宿主按**路径**装配，因此这里先落临时文件。
 
 | 符号 | 用途 | 调用处 |
 | --- | --- | --- |
-| `expand_forward_components()` | 展开消息链里的合并转发，正文写回链与消息字符串 | `src/chat/message_receive/bot.py` |
+| `expand_forward_components()` | 展开消息链里的合并转发，正文写回链与消息字符串 | `event/receive.py::prepare_incoming()` |
 | `forward_content_of()` | 按 `msg_id` + `path` 取转发内容，供 `view_forward_message` 工具 | `src/maisaka/builtin_tool/view_forward_message.py` |
 | `_expand_nodes_text()` / `_join_node_lines()` / `_node_marker()` | 把 `Node`/`Nodes` 展开成上游【合并转发消息】形态 | 内部 |
 | `_fetch_forward_texts()` / `_parse_forward_payload()` | 拉取并解析 `get_forward_msg` 返回 | 内部 |

@@ -29,15 +29,15 @@ from typing import Dict, List, Optional, Tuple
 import asyncio
 import hashlib
 
-from ....astrbot_compat.event.message_adapter import (
+from .message_adapter import (
     compose_message_text,
     face_text,
     is_image_component,
     raw_face_payloads,
 )
-from ...common.async_work import run_sync_work
-from ...common.logger import get_logger
-from .image_receive_compressor import ReceivedImage, process_received_images_in_message
+from ...src.common.async_work import run_sync_work
+from ...src.common.logger import get_logger
+from ...src.chat.message_receive.image_receive_compressor import ReceivedImage, process_received_images_in_message
 
 logger = get_logger("image_processor")
 

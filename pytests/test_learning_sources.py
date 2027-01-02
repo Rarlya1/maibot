@@ -51,7 +51,7 @@ class LearningSourceTest(IsolatedAsyncioTestCase):
         components = [At(qq="11"), Plain("本人发言")]
         event.get_messages.return_value = components
         self.assertEqual(extract_learning_text(to_session_message(event).raw_message), "本人发言")
-        with patch("maibot.src.chat.message_receive.bot.expand_forward_components", new=AsyncMock(
+        with patch("maibot.astrbot_compat.event.receive.expand_forward_components", new=AsyncMock(
             side_effect=lambda _: components.append(Plain("转发他人发言"))
         )):
             for sender in ("99", "42", "11", "11"):
@@ -75,7 +75,7 @@ class LearningSourceTest(IsolatedAsyncioTestCase):
         event.get_message_str.return_value = "alpha alpha expanded expanded"
         components = [Plain("alpha"), At(qq="21"), Plain("alpha")]
         event.get_messages.return_value = components
-        with patch("maibot.src.chat.message_receive.bot.expand_forward_components", new=AsyncMock(
+        with patch("maibot.astrbot_compat.event.receive.expand_forward_components", new=AsyncMock(
             side_effect=lambda _: components.append(Plain("expanded expanded"))
         )):
             await self.plugin.on_feature_message(event)
