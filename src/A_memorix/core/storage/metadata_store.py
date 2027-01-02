@@ -51,6 +51,7 @@ PARAGRAPH_SCOPE_CTE = """
         UNION
         SELECT paragraph_hash, json_extract(metadata_json,'$.chat_id')
         FROM external_memory_refs WHERE json_extract(metadata_json,'$.chat_id')!=''
+          AND json_extract(metadata_json,'$.chat_id') NOT GLOB 'migration_archive:*'
         UNION
         SELECT hash, substr(source,14) FROM paragraphs WHERE source LIKE 'chat_summary:%'
     ), paragraph_owners AS (

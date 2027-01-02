@@ -3,7 +3,7 @@
 from astrbot.api.star import StarTools
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 from werkzeug.datastructures import MultiDict
 import re
@@ -12,6 +12,7 @@ from maibot.astrbot_compat.core import page_api
 from maibot.astrbot_compat.core.planner_tools import PlannerTurn, build_specs
 from maibot.main import MaiBot
 from maibot.src.A_memorix.core.runtime.services.search_hit_processing_service import MemorySearchHitProcessingService
+from maibot.src.A_memorix.core.utils.matcher import AhoCorasick
 from maibot.src.A_memorix.core.utils.summary_identity import observe_identity
 from maibot.src.config.config import global_config
 from maibot.src.core.tooling import ToolExecutionResult, ToolInvocation, ToolSpec
@@ -27,6 +28,20 @@ PRIVATE = "Mock:FriendMessage:B"
 OTHER = "Mock:GroupMessage:C"
 TEXT = "周五去杭州游泳"
 SECRET = "私聊独有的厦门行程"
+
+
+class EntityMatcherTest(TestCase):
+    def test_native_and_python_entity_matches_include_overlaps(self) -> None:
+        native = AhoCorasick(native_min_patterns=3)
+        python = AhoCorasick(native_min_patterns=4)
+        for matcher in (native, python):
+            for pattern in ("上海", "上海市", "海市"):
+                matcher.add_pattern(pattern)
+            matcher.build()
+            self.assertCountEqual(matcher.search("上海市"), [(1, "上海"), (2, "上海市"), (2, "海市")])
+            self.assertEqual(matcher.find_all("上海市上海"), {"上海": 2, "上海市": 1, "海市": 1})
+        self.assertIsNotNone(native._native_matcher)
+        self.assertIsNone(python._native_matcher)
 
 
 class MemoryScopeTest(IsolatedAsyncioTestCase):
@@ -146,6 +161,37 @@ class MemoryScopeTest(IsolatedAsyncioTestCase):
         self.request.query = MultiDict({"revision": updated["revision"]})
         self.assertTrue((await self.api.delete_group(saved["id"]))["success"])
         self.assertEqual(sharing_group_service.list_groups(), [])
+
+    async def test_chat_memory_migration_preserves_scoped_evidence_and_restores(self) -> None:
+        migrate = self.service.chat_migration
+        await self.service.ingest_summary(external_id="private", chat_id=PRIVATE, text=SECRET)
+        query = "SELECT hash, source, metadata FROM paragraphs ORDER BY hash"
+        before = self.store.query(query)
+        preview = await migrate(action="snapshot", source=GROUP, target=PRIVATE)
+        self.assertEqual(preview["counts"]["target"], 2)
+        result = await migrate(action="apply", job_id="copy", source=GROUP, target=PRIVATE, expected=preview["fingerprint"])
+        self.assertTrue(result["success"])
+        self.assertEqual(set(await self.service.chat_ids()), {GROUP, PRIVATE})
+        for chat in (GROUP, PRIVATE):
+            hits = (await self.service.search("杭州游泳", chat_id=chat)).hits
+            hit = next(item for item in hits if item.hash_value == self.key)
+            self.assertEqual(hit.metadata["tags"], ["群聊标签"])
+            self.assertEqual(hit.metadata["chat_id"], chat)
+        self.assertFalse((await self.service.search("厦门", chat_id=PRIVATE)).hits)
+        self.assertTrue((await migrate(action="restore", job_id="copy"))["success"])
+        self.assertEqual(self.store.query(query), before)
+
+    async def test_chat_memory_migration_rejects_stale_or_invalid_preview(self) -> None:
+        migrate = self.service.chat_migration
+        with self.assertRaisesRegex(ValueError, "不同"):
+            await migrate(action="snapshot", source=GROUP, target=GROUP)
+        with self.assertRaisesRegex(ValueError, "未知记忆迁移"):
+            await migrate(action="delete")
+        preview = await migrate(action="snapshot", source=OTHER, target=PRIVATE)
+        await self.service.ingest_summary(external_id="private", chat_id=PRIVATE, text=SECRET)
+        with self.assertRaisesRegex(ValueError, "记忆已变化"):
+            await migrate(action="apply", job_id="stale", source=OTHER, target=PRIVATE, expected=preview["fingerprint"])
+        self.assertEqual(set(await self.service.chat_ids()), {GROUP, PRIVATE})
 
     async def test_scoped_delete_and_restore(self) -> None:
         self.assertEqual(set(await self.service.chat_ids()), {GROUP, PRIVATE})

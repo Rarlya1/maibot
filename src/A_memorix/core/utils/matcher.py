@@ -7,9 +7,9 @@
 from collections import deque
 from typing import Dict, List, Optional, Set, Tuple
 
-from ....common.logger import get_logger
-
 import os
+
+from ....common.logger import get_logger
 
 try:
     import ahocorasick_rs  # type: ignore
@@ -132,7 +132,7 @@ class AhoCorasick:
         """
         if self._native_matcher is not None:
             try:
-                matches = self._native_matcher.find_matches_as_indexes(text)  # type: ignore[attr-defined]
+                matches = self._native_matcher.find_matches_as_indexes(text, overlapping=True)  # type: ignore[attr-defined]
                 return [
                     (int(end) - 1, self._native_patterns[int(pattern_index)]) for pattern_index, _start, end in matches
                 ]
@@ -161,7 +161,7 @@ class AhoCorasick:
         if self._native_matcher is not None:
             try:
                 stats: Dict[str, int] = {}
-                for pattern in self._native_matcher.find_matches_as_strings(text):  # type: ignore[attr-defined]
+                for pattern in self._native_matcher.find_matches_as_strings(text, overlapping=True):  # type: ignore[attr-defined]
                     stats[str(pattern)] = stats.get(str(pattern), 0) + 1
                 return stats
             except (IndexError, RuntimeError, TypeError, ValueError) as exc:

@@ -37,11 +37,14 @@
 
 ## 安装与依赖
 
+本插件不能独立运行。请先按 AstrBot 的安装说明装好宿主及其 `pyproject.toml` 中的依赖，包括 `jieba`、`ormsgpack`、`openai`、`aiohttp`、`httpx`、`psutil`、`mcp` 和 `Pillow`（导入名 `PIL`）。插件的 `requirements.txt` 只列附加依赖，不重复约束宿主包版本。
+
 1. 将本仓库放入 AstrBot 的插件目录（如 `data/plugins/maibot`）。
-2. 安装插件附加 Python 依赖：
+2. 在 **AstrBot 使用的 Python 环境**中进入插件目录，安装附加依赖：
    ```bash
-   pip install -r requirements.txt
+   python -m pip install -r requirements.txt
    ```
+   其中 `ahocorasick-rs` 用于 A_memorix 实体匹配。默认达到 3000 个不同模式时启用原生匹配器；小词表或未安装该包时使用 Python 实现。
 3. 重载或重启 AstrBot，在插件配置页中配置决策模型、视觉模型、嵌入模型及各项开关即可使用。
 
 ## 致谢与来源

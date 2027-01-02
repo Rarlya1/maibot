@@ -166,6 +166,20 @@ class AMemorixHostService:
                 return await self._dispatch(kernel, component_name, args or {})
 
     async def _dispatch(self, kernel: SDKMemoryKernel, component_name: str, payload: Dict[str, Any]) -> Any:
+        if component_name == "memory_chat_migration":
+            from .core.runtime.services.chat_migration_service import ChatMemoryMigration
+
+            service = ChatMemoryMigration(kernel.metadata_store)
+            action = payload["action"]
+            arguments = {key: value for key, value in payload.items() if key != "action"}
+            if action == "snapshot":
+                return await run_sync_work(service.snapshot, **arguments)
+            if action == "apply":
+                return await run_sync_work(service.apply, **arguments)
+            if action == "restore":
+                return await run_sync_work(service.restore, **arguments)
+            raise ValueError("未知记忆迁移动作")
+
         if component_name == "search_memory":
             from .core.runtime.sdk_memory_kernel import KernelSearchRequest
 

@@ -21,7 +21,7 @@
 | 主文档项目 | 结论 | 验收范围 |
 | --- | --- | --- |
 | 1. 固定基线 | 已完成 | 原工作区快照与上游版本见下节；迁移、宿主接入、学习分别提交。 |
-| 2. 原版记忆内核 | 已接入 | `057e41f` 起使用 `MemoryService → AMemorixHostService → SDKMemoryKernel`。按下节口径复查 `A_memorix/core`：上游 114 个文件均有同路径实现，其中 56 个文件的内容逐字节一致，插件共 116 个。宿主适配、会话归属和证据过滤存在实际差异，并非原样镜像。 |
+| 2. 原版记忆内核 | 已接入 | `057e41f` 起使用 `MemoryService → AMemorixHostService → SDKMemoryKernel`。按非 `__init__.py` 的 Python 文件统计，`A_memorix/core` 上游 114 个，插件 113 个，113 个同路径，其中 54 个逐字节一致。仅上游自检脚本使用的 `runtime/lifecycle_orchestrator.py` 未引入。文件数不表示运行时接入范围，见[差异台账 H21–H23](upstream-differences.md)。 |
 | 3. 消费者 | 主要链路已验证 | `pytests/test_memory_host.py` 验证摘要检查点、停机恢复、模型请求中重载、图片工具、补向量和回复后事实。`pytests/test_memory_scope.py` 验证无嵌入召回、共享组、同文和同名隔离、Planner、回复注入、关系维护、管理 API 删除与恢复。未覆盖所有上游管理操作、浏览器交互或真实模型的提取质量。 |
 | 4. 学习模块 | 已评估，选取语料链路 | `1b732df` 接入会话消息缓冲。`pytests/test_learning_sources.py` 验证来源、去重、并发入站时的批次边界。默认使用快速表达与会话内黑话；可启用表达精细档及显式黑话共享组。 |
 | 5. 独立发展 | 持续约定 | Planner 交接、宿主工具和发送仍由 AstrBot 链路负责。按组件核对后续差异，不以复刻上游所有功能为目标。 |

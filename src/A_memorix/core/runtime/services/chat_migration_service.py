@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Sequence, Union
 import hashlib
 import json
 
+from ...utils.metadata import paragraph_chat_metadata
 from .search_hit_processing_service import MemorySearchHitProcessingService
 
 
@@ -133,17 +134,27 @@ class ChatMemoryMigration:
                 if source in scopes:
                     scopes.add(target)
                 meta = json.loads(row["metadata"] or "{}")
-                for key in ("chat_id", "session_id", "stream_id", "chat_ids", "session_ids", "stream_ids"):
-                    meta.pop(key, None)
-                meta.update(scope_type="chat", chat_ids=sorted(scopes))
                 if scopes:
-                    meta["chat_id"] = source if source in scopes else sorted(scopes)[0]
-                # 没有归属的旧目标内容仍留在恢复账本，不能因旧 source 字段重新进入检索。
-                patch = {"metadata": _json(meta)}
-                if not scopes:
-                    patch["source"] = f"migration_archive:{job_id}:{row['hash']}"
-                    meta["source"] = patch["source"]
-                    patch["metadata"] = _json(meta)
+                    owners = sorted(scopes)
+                    primary = source if source in scopes else owners[0]
+                    bindings = {}
+                    for owner in owners:
+                        binding = paragraph_chat_metadata(meta, source if owner == target else owner)
+                        for key in ("chat_ids", "session_id", "session_ids", "stream_id", "stream_ids", "dedup_chat_bindings"):
+                            binding.pop(key, None)
+                        binding["chat_id"] = owner
+                        if owner == target and binding.get("source") == f"chat_summary:{source}":
+                            binding["source"] = f"chat_summary:{owner}"
+                        bindings[owner] = binding
+                    meta = dict(bindings[primary], scope_type="chat", chat_ids=owners, dedup_chat_bindings=bindings)
+                    patch = {"metadata": _json(meta)}
+                    if row["source"] == f"chat_summary:{target}":
+                        patch["source"] = f"chat_summary:{primary}"
+                else:
+                    # 没有归属的旧目标内容仍留在恢复账本，不能因旧 source 字段重新进入检索。
+                    archive = f"migration_archive:{job_id}:{row['hash']}"
+                    meta = {"scope_type": "chat", "chat_ids": [], "source": archive}
+                    patch = {"metadata": _json(meta), "source": archive}
                 update("paragraphs", "hash", row, patch)
             episode_ids = {
                 row["episode_id"]: f"migration_{job_id}_{row['episode_id']}"

@@ -1,4 +1,5 @@
-# AstrBot 已自带 jieba，这里只列插件额外需要的包。
+# 仅列 AstrBot 宿主环境以外的依赖，安装前提见 README。
+ahocorasick-rs>=1.0.3
 faiss-cpu>=1.11.0
 numpy>=2.2.6
 pypinyin>=0.50

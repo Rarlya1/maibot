@@ -28,6 +28,9 @@
 | H18 | 记忆生命周期 | 独立配置文件、异步启动与启动期 JSONL 写队列 | AstrBot 管理配置。请求等待内核就绪，热更新在入口锁内排空旧请求；初始化期间配置变化就关闭过期实例，禁用时写入不计成功。 | 聊天摘要和图片由各自的 SQLite 队列恢复，不另建通用重放队列。模型变更须在排空前通知向量重建任务。 |
 | H19 | 图片文件归属 | 自建图片目录，登记和清理时可操作磁盘文件 | `image_manager.py` 通过 `ensure_image_saved()` 登记宿主文件，`_get_image_record()` 查询记录，`get_image_description()` 调度识图，`await_description()` 等待结果。 | 不创建独立图片副本，不移植会删除宿主共享文件的 `delete_image()` 或无效描述清理流程。 |
 | H20 | 记忆模型路由 | 任务配置与独立模型客户端 | 文本任务默认使用学习模型或规划模型，单模型选择器按 AstrBot 文本 Provider ID 固定本次调用。嵌入使用宿主同模型、同维度的候选集合。 | 嵌入请求只向宿主传文本，维度参数由宿主模型页控制；内核负责校验结果及隔离缓存。 |
+| H21 | 记忆初始化 | 生产入口由 `SDKMemoryKernel` 调用 `MemoryRuntimeLifecycleService`；旧 `lifecycle_orchestrator.py` 仅供 `A_memorix/scripts/runtime_self_check.py` 使用 | 沿用生产入口，不打包独立自检脚本及其编排器 | 内核初始化、后台任务和停机只有一套生命周期。 |
+| H22 | 聊天流记忆迁移 | `src/services/chat_migration_service.py` 协调整个实例的迁移，记忆部分交给 `memory_chat_migration` | `MemoryService.chat_migration()` 通过宿主分发到 `ChatMemoryMigration`，支持 `snapshot`、`apply` 和 `restore`。按会话复制同文证据，归档引用不列入会话。 | 仅插件内部的长期记忆操作，不提供上游整套在线迁移任务、启动恢复或 WebUI；不同于旧库转换脚本。 |
+| H23 | 实体匹配 | 原生库默认不返回重叠命中，Python 实现统计全部命中 | `ahocorasick-rs` 随附加依赖安装，原生查询与计数显式开启 `overlapping=True` | 切换匹配器时不会漏掉相互重叠的实体。 |
 
 ## 二、插件策略与行为差异
 

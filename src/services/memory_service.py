@@ -188,6 +188,17 @@ class MemoryService(AMemorixHostService):
             evidence=[item for item in (payload.get("evidence") or []) if isinstance(item, dict)],
         )
 
+    async def chat_migration(self, *, action: str, **kwargs: str) -> Dict[str, Any]:
+        """按聊天流复制或恢复长期记忆，调用方负责协调其他业务数据。"""
+        if action in {"snapshot", "apply"}:
+            source, target = kwargs["source"].strip(), kwargs["target"].strip()
+            if not source or not target or source == target:
+                raise ValueError("来源和目标必须是两个不同的非空聊天流")
+            kwargs.update(source=source, target=target)
+        if action in {"apply", "restore"} and not kwargs["job_id"].strip():
+            raise ValueError("记忆迁移任务 ID 不能为空")
+        return await self._invoke_admin("memory_chat_migration", action=action, **kwargs)
+
     async def chat_ids(self) -> List[str]:
         async with self.use_kernel() as kernel:
             rows = await run_sync_work(kernel.metadata_store.query, PARAGRAPH_SCOPE_CTE + """
