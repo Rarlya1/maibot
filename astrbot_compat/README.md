@@ -259,12 +259,12 @@ base64 交字节，宿主按**路径**装配，因此这里先落临时文件。
 | --- | --- | --- |
 | `load_history()` / `text_history()` | 读取活动历史，去除图片块并保留占位或描述 | `core/history_compressor.py`、`core/handover.py` 等 |
 | `save_entries()` | 批量追加消息，返回写入的会话 ID | `ChatRuntime._save()` |
-| `replace_history()` | 核对来源会话、历史与版本后写入共享摘要和近期聊天 | `core/history_compressor.py::maintain_history()` |
+| `replace_history()` | 核对会话与原历史前缀，仅替换已读部分，保留并返回并发追加的尾部 | `core/history_compressor.py::maintain_history()` |
 | `fill_content()` | 按会话和独立消息编号定位，向正文补写尚未出现的图片描述 | `event/receive.py::_fill_image_blocks()` |
 | `append_sent_image_blocks()` | 将已发送图片的文字描述或占位补到 assistant 消息 | `event/reply.py::_writer_of_sent_images()` |
 | `context_summary_text()` | 读取插件持久化的上下文摘要 | `core/history_compressor.py` 等 |
 | `image_content_blocks()` | 按核心组装流程为批内未识别图片生成临时图片块 | `core/handover.py::inject()` |
-| `_open()` / `_decode()` / `_mutate()` | 与主会话共用会话锁，按事件版本写回。普通追加冲突重读重试，过期摘要不重用 | 内部 |
+| `_open()` / `_decode()` / `_mutate()` | 与主会话共用会话锁，按事件版本写回。版本冲突时重读并重新校验前缀；会话切换、重置或原文编辑时拒绝旧摘要 | 内部 |
 
 ### `utils/forward.py` — 合并转发的展开
 

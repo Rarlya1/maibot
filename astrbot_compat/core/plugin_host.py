@@ -277,6 +277,17 @@ class PluginHost:
             ),
         )
 
+    def track_image_task(self, session_id: str, task: asyncio.Task) -> None:
+        """统一跟踪收发图片的历史回填任务，后台任务异常只记录一次。"""
+        self._image_tasks.add(task)
+
+        def done(finished: asyncio.Task) -> None:
+            self._image_tasks.discard(finished)
+            if not finished.cancelled() and (error := finished.exception()):
+                logger.warning(f"[MaiBot] 回填图片历史失败: {error} session={session_id}")
+
+        task.add_done_callback(done)
+
     async def _sync_image_description(self, content_hash: str, text: str) -> None:
         """把后台生成的图片描述补写进图片记忆。
 

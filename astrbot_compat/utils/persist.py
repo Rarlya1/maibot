@@ -13,7 +13,7 @@ from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.utils.image_input import prepare_request_images
 from astrbot.core.utils.media_utils import IMAGE_COMPRESS_DEFAULT_MAX_SIZE
 from astrbot.core.utils.session_lock import session_lock_manager
-from typing import List, Optional
+from typing import Callable, List, Optional
 import json
 
 from ..event.message_adapter import image_refs_of
@@ -36,6 +36,10 @@ bot 自身的发言被引用时也走同样的形态。
 
 CONTEXT_SUMMARY_MARKER = "【上下文状态摘要-内部参考】\n"
 """持久化摘要消息的内部标记。"""
+
+
+class HistoryChanged(ConversationConflictError):
+    """会话已切换或摘要依据的原文已改变，不能再提交旧快照。"""
 
 
 def _decode(history) -> list:
@@ -71,7 +75,8 @@ PERSIST_CONFLICT_ATTEMPTS = 3
 
 
 async def _mutate(
-    conv_mgr, session_id: str, mutate, *, expected: Optional[dict] = None, saved: Optional[dict] = None,
+    conv_mgr, session_id: str, mutate: Callable[[List[dict]], bool], *,
+    expected_cid: str = "", saved: Optional[dict] = None,
 ) -> bool:
     """读历史、就地施加改动、整段写回;遇版本冲突重读重试。
 
@@ -85,8 +90,8 @@ async def _mutate(
         for attempt in range(1, PERSIST_CONFLICT_ATTEMPTS + 1):
             current = {}
             conversation_id, history = await _open(conv_mgr, session_id, current)
-            if expected and any(current.get(key) != expected[key] for key in ("cid", "revision") if key in expected):
-                raise ConversationConflictError("生成摘要期间会话历史已变化，取消写入")
+            if expected_cid and conversation_id != expected_cid:
+                raise HistoryChanged("会话已切换，取消旧会话写入")
             if conversation_id is None:
                 return False
             history = text_history(history)
@@ -104,16 +109,16 @@ async def _mutate(
                     saved.update(current)
                 return True
             except ConversationConflictError:
-                if expected and "revision" in expected:
-                    raise
                 if attempt >= PERSIST_CONFLICT_ATTEMPTS:
+                    if expected_cid:
+                        raise
                     logger.warning(
                         f"[MaiBot] conversation 连续 {attempt} 次版本冲突,放弃本次写入:"
                         f" session={session_id}"
                     )
                     return False
             except Exception as e:
-                if expected:
+                if expected_cid:
                     raise
                 logger.warning(f"[MaiBot] 写入 conversation 失败: {e}")
                 return False
@@ -328,16 +333,21 @@ async def save_entries(conv_mgr, session_id: str, entries: List[dict]) -> Option
 
 async def replace_history(
     conv_mgr, session_id: str, retained: List[dict], *, source: List[dict], snapshot: dict,
-) -> None:
-    """只对生成摘要时读取的同一份会话投影提交变更。"""
-    def replace(history: list) -> bool:
-        if history != source:
-            raise ConversationConflictError("生成摘要期间会话历史已变化，取消写入")
-        history[:] = retained
+) -> List[dict]:
+    """只替换摘要覆盖的原历史，返回生成期间同一会话新追加的消息。"""
+    appended = []
+
+    def replace(history: List[dict]) -> bool:
+        if history[:len(source)] != source:
+            raise HistoryChanged("生成摘要期间会话历史已变化，取消写入")
+        # 每次版本冲突都从新读到的历史取尾部，不重复拼接上次尝试的消息。
+        appended[:] = history[len(source):]
+        history[:len(source)] = retained
         return True
 
-    if not await _mutate(conv_mgr, session_id, replace, expected=snapshot):
+    if not await _mutate(conv_mgr, session_id, replace, expected_cid=snapshot.get("cid", "")):
         raise RuntimeError(f"无法持久化会话 {session_id} 的上下文")
+    return appended
 
 
 async def fill_content(
@@ -370,7 +380,10 @@ async def fill_content(
             return True
         return False
 
-    return await _mutate(conv_mgr, session_id, append_blocks, expected={"cid": cid} if cid else None)
+    try:
+        return await _mutate(conv_mgr, session_id, append_blocks, expected_cid=cid)
+    except HistoryChanged:
+        return False
 
 
 async def image_content_blocks(components, event: AstrMessageEvent) -> List[dict]:

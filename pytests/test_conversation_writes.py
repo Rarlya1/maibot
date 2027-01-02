@@ -298,7 +298,7 @@ class ConversationWritesTest(IsolatedAsyncioTestCase):
         history = [{"role": "user", "content": f"消息id：{i}"} for i in range(10)]
         self.enterContext(patch("maibot.astrbot_compat.core.history_compressor.load_history", return_value=history))
         self.enterContext(patch(module + "planner_history", return_value={}))
-        append = self.enterContext(patch("maibot.astrbot_compat.core.history_compressor.replace_history"))
+        append = self.enterContext(patch("maibot.astrbot_compat.core.history_compressor.replace_history", return_value=[]))
         tools = {mid: [
             {"role": "assistant", "tool_calls": [{"id": mid, "function": {"name": "query", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": mid, "content": "结果" + mid},
@@ -395,6 +395,7 @@ class ConversationWritesTest(IsolatedAsyncioTestCase):
         self.assertEqual(list(tools), ["1", "3"])
         self.assertIs(runtime.planner_request_snapshot, request)
         append.side_effect = None
+        append.return_value = []
         messages, count, anchor = await build_decision_context(
             None, "A", "系统", "bot", 12, [], 0, provider=provider, tool_history=tools, runtime=runtime,
         )
@@ -543,6 +544,86 @@ class ConversationWritesTest(IsolatedAsyncioTestCase):
         with self.assertRaises(ConversationConflictError):
             await maintain_history(manager, session, 10, [], trimmed_count=0, trimmed_anchor="", tool_history=tools,
                                    provider=provider, cid="other")
+
+    async def test_compaction_commits_with_concurrent_native_appends(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        db = SQLiteDatabase(str(root / "conversation.db"))
+        self.addAsyncCleanup(db.engine.dispose)
+        await db.initialize()
+        manager = ConversationManager(db)
+        session = "Mock:GroupMessage:42"
+        history = [{"role": "user", "content": f"消息id：{i}"} for i in range(10)]
+        store = db.conversation_store
+        cid = (await store.create(umo=session, platform_id="Mock", content=history)).conversation_id
+        manager.session_conversations[session] = cid
+        blocks = [{"type": "text", "text": "消息id：10"}]
+        reply = {"role": "assistant", "content": "新回复"}
+        append = store.append
+
+        async def during_summary(**kwargs):
+            await save_entries(manager, session, [{"blocks": blocks}])
+            return LLMResponse("assistant", '{"topics":["滚动摘要"]}')
+
+        async def race(*args, **kwargs):
+            if context_summary_text(kwargs["history"][0]) and writer.await_count == 2:
+                latest = await store.read(cid)
+                await append(cid, [], history=[*latest.messages, reply], origin="plugin")
+            return await append(*args, **kwargs)
+
+        writer = self.enterContext(patch.object(store, "append", side_effect=race))
+        provider = SimpleNamespace(text_chat=AsyncMock(side_effect=during_summary))
+        runtime = SimpleNamespace(planner_request_snapshot=ResponseRequest(provider, "系统", [], cid=cid))
+        turn = SimpleNamespace()
+        kept, restored, summary, count, anchor = await asyncio.wait_for(maintain_history(
+            manager, session, 10, [], trimmed_count=0, trimmed_anchor="", tool_history={},
+            provider=provider, runtime=runtime, turn=turn,
+        ), 5)
+        saved = (await store.read(cid)).messages
+        self.assertEqual(writer.await_count, 3)
+        self.assertIn("滚动摘要", context_summary_text(summary))
+        self.assertEqual(saved, [summary, *history[-5:], {"role": "user", "content": blocks}, reply])
+        self.assertEqual(kept, saved[1:])
+        self.assertEqual(restored, kept)
+        self.assertEqual(turn.history_source, saved)
+        self.assertEqual((count, anchor), (0, ""))
+        self.assertIsNone(runtime.planner_request_snapshot)
+        provider.text_chat.assert_awaited_once()
+
+    async def test_summary_reloads_edited_history_without_using_stale_tools(self) -> None:
+        history = [{"role": "user", "content": f"消息id：{i}"} for i in range(10)]
+        conversation = SimpleNamespace(revision=None, history=history)
+        manager = SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="cid"),
+                                  get_conversation=AsyncMock(return_value=conversation), update_conversation=AsyncMock())
+
+        async def during_summary(**kwargs):
+            conversation.history = [*history[:-1], {"role": "user", "content": "补写的图片描述"}]
+            return LLMResponse("assistant", '{"topics":["过期摘要"]}')
+
+        provider = SimpleNamespace(text_chat=AsyncMock(side_effect=during_summary))
+        runtime = SimpleNamespace(planner_request_snapshot=ResponseRequest(provider, "系统", [], cid="cid"))
+        turn = SimpleNamespace()
+        tools = {"0": [{"role": "tool", "tool_call_id": "x", "content": "待压缩"}]}
+        kept, restored, summary, _, _ = await maintain_history(
+            manager, "A", 10, [], trimmed_count=0, trimmed_anchor="", tool_history=tools,
+            provider=provider, runtime=runtime, turn=turn,
+        )
+        self.assertEqual(turn.history_source, conversation.history)
+        self.assertEqual(kept, conversation.history[-5:])
+        self.assertEqual(restored, kept)
+        self.assertIn("0", tools)
+        self.assertIsNone(summary)
+        self.assertIsNone(runtime.planner_request_snapshot)
+        provider.text_chat.assert_awaited_once()
+        manager.update_conversation.assert_not_awaited()
+
+    async def test_summary_does_not_merge_identical_prefix_from_another_conversation(self) -> None:
+        history = [{"role": "user", "content": "相同前缀"}]
+        manager = SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value="new"),
+                                  get_conversation=AsyncMock(return_value=SimpleNamespace(revision=None, history=history)),
+                                  update_conversation=AsyncMock())
+        with self.assertRaises(ConversationConflictError):
+            await replace_history(manager, "A", [], source=history, snapshot={"cid": "old"})
+        manager.update_conversation.assert_not_awaited()
 
     async def test_reset_during_compression_preserves_new_messages(self) -> None:
         session = "Mock:GroupMessage:42"

@@ -33,7 +33,7 @@ from ...astrbot_compat.utils import (
     load_history,
     save_entries,
 )
-from ...astrbot_compat.utils.persist import _anchor_of, _item_text
+from ...astrbot_compat.utils.persist import HistoryChanged, _anchor_of, _item_text
 from ..chat.debounce import MessageDebouncer
 from ..chat.debounce.message_adapter import get_message_shape
 from ..chat.message_receive.message import SessionMessage
@@ -746,12 +746,14 @@ class MaisakaHeartFlowChatting:
                     tool_history=self.tool_history, provider=provider, cid=cid, runtime=self,
                 )
                 self.set_trimmed_count(count, anchor)
-            if any(item.get("unrecognized_images") for item in entries):
-                task = asyncio.create_task(self.host._fill_image_blocks(self.session_id, entries, cid))
-                self.host._image_tasks.add(task)
-                task.add_done_callback(self.host._on_image_memory_task_done)
+        except HistoryChanged as exc:
+            logger.debug(f"[MaiBot] 跳过过期的会话维护: {exc} session={self.session_id}")
         except Exception:
             logger.exception(f"[MaiBot] 会话历史维护失败: {self.session_id}")
+            return
+        if any(item.get("unrecognized_images") for item in entries):
+            task = asyncio.create_task(self.host._fill_image_blocks(self.session_id, entries, cid))
+            self.host.track_image_task(self.session_id, task)
 
     async def drain_batch(self, entries: List[dict]) -> None:
         try:

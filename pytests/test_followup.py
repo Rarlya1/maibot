@@ -918,7 +918,10 @@ class FollowupTest(IsolatedAsyncioTestCase):
         self.history.extend(saved)
         self.manager.update_conversation = AsyncMock()
         self.enterContext(patch.object(self.plugin.image_manager, "await_description", return_value="小猫"))
-        await self.plugin._fill_image_blocks(CHAT, [entry], "cid")
+        await self.runtime.maintain_history([entry], "cid")
+        self.assertEqual(len(self.plugin._image_tasks), 1)
+        await asyncio.gather(*self.plugin._image_tasks)
+        self.assertFalse(self.plugin._image_tasks)
         updated = self.manager.update_conversation.await_args.kwargs["history"]
         self.assertIn("<image_content>小猫</image_content>", str(updated[-1]))
         self.assertNotIn("image_url", str(updated))

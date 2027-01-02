@@ -1,6 +1,5 @@
 """宿主会话历史与 Planner 共用的压缩快照。"""
 
-from astrbot.core.conversation_mgr import ConversationConflictError
 from astrbot.core.utils.session_lock import session_lock_manager
 from math import ceil
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
@@ -9,7 +8,9 @@ import asyncio
 from ..adapters.compaction import project_messages
 from .entries import entry_blocks
 from .tooling import Provider
-from ..utils.persist import CONTEXT_SUMMARY_MARKER, _anchor_of, context_summary_text, load_history, replace_history
+from ..utils.persist import (
+    CONTEXT_SUMMARY_MARKER, HistoryChanged, _anchor_of, context_summary_text, load_history, replace_history,
+)
 from ...src.common.logger import get_logger
 from ...src.maisaka.context.compaction import ContextSummaryMessage, PlannerRequestSnapshot, build_context_summary
 
@@ -129,12 +130,12 @@ async def maintain_history(
     provider: Optional[Provider], cid: str = "",
     runtime: Optional["ChatRuntime"] = None, turn: Optional["PlannerTurn"] = None,
 ) -> Tuple[List[dict], List[dict], Optional[dict], int, str]:
-    """锁内取快照，锁外生成摘要，版本一致才把摘要和近期原文一起提交。"""
+    """锁内取快照，锁外生成摘要，提交时保留同期追加的消息。"""
     snapshot = {}
     async with session_lock_manager.acquire_lock(session_id):
         source = await load_history(conv_mgr, session_id, snapshot=snapshot)
     if cid and snapshot.get("cid") != cid:
-        raise ConversationConflictError("会话已切换，取消旧会话维护")
+        raise HistoryChanged("会话已切换，取消旧会话维护")
     request = runtime.planner_request_snapshot if runtime is not None else None
     if request is not None and (
         request.cid != snapshot.get("cid", "") or request.provider is not provider
@@ -149,14 +150,20 @@ async def maintain_history(
         source, max_context_size, trimmed_count, trimmed_anchor,
         removed=removed, tool_history=selected, host_tool_count=host_tool_count,
     )
-    restored = []
-    for item in history:
-        restored.append(item)
-        if item["role"] == "user" and (mid := _anchor_of(item)) in selected:
-            restored.extend(exchange.copy() for exchange in selected[mid])
+
+    def restore_tools(messages: List[dict]) -> List[dict]:
+        restored = []
+        for item in messages:
+            restored.append(item)
+            if item["role"] == "user" and (mid := _anchor_of(item)) in selected:
+                restored.extend(exchange.copy() for exchange in selected[mid])
+        return restored
+
+    restored = restore_tools(history)
     # 冷启动先让 Planner 看见近期原文，拿到真实请求前缀后再提交裁切。
     defer_compaction = bool(removed) and provider is not None and request is None
-    if removed and not defer_compaction:
+    compact = bool(removed) and not defer_compaction
+    if compact:
         if request is not None:
             try:
                 # 宿主重读后对象身份不同；先按原始位置、消息编号和工具调用编号找回覆盖关系。
@@ -191,17 +198,38 @@ async def maintain_history(
         if summary is not None:
             retained.append(summary)
         retained.extend(history)
-        await replace_history(conv_mgr, session_id, retained, source=source, snapshot=snapshot)
-        if runtime is not None:
+    else:
+        retained = source
+    if compact or snapshot.get("images_removed"):
+        try:
+            appended = await replace_history(conv_mgr, session_id, retained, source=source, snapshot=snapshot)
+        except HistoryChanged:
+            if turn is None:
+                raise
+            # Planner 仍需本轮上下文；历史被改写时只读取新窗口，不再请求旧摘要。
+            snapshot = {}
+            async with session_lock_manager.acquire_lock(session_id):
+                source = await load_history(conv_mgr, session_id, snapshot=snapshot)
+            selected = dict(tool_history) if tool_history else {}
+            history, trimmed, anchor = trim_history(source, max_context_size, None, tool_history=selected)
+            restored = restore_tools(history)
+            summary = next((m for m in reversed(source) if context_summary_text(m) is not None), None)
+            defer_compaction = True
+            logger.debug(f"会话历史已改写，Planner 重新选窗: session={session_id}")
+        else:
+            if appended:
+                recent, _, _ = trim_history(appended, 0, 0)
+                history.extend(recent)
+                restored.extend(restore_tools(recent))
+            if compact:
+                trimmed, anchor = 0, ""
+                logger.info(
+                    f"上下文压缩完成: session={session_id} 宿主={len(source)}->{len(retained)} "
+                    f"同期追加={len(appended)} 保留聊天={len(history)} 保留工具={len(restored) - len(history)}"
+                )
+            source = [*retained, *appended]
+        if compact and runtime is not None and runtime.planner_request_snapshot is request:
             runtime.planner_request_snapshot = None
-        trimmed, anchor = 0, ""
-        logger.info(
-            f"上下文压缩完成: session={session_id} 宿主={len(source)}->{len(retained)} "
-            f"保留聊天={len(history)} 保留工具={len(restored) - len(history)}"
-        )
-        source = retained
-    elif snapshot.get("images_removed"):
-        await replace_history(conv_mgr, session_id, source, source=source, snapshot=snapshot)
     if turn is not None:
         turn.conversation_id = snapshot.get("cid", "")
         turn.history_source = source

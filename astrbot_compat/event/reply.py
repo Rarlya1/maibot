@@ -431,11 +431,7 @@ class ReplyEvents:
         writer = asyncio.create_task(
             self._writer_of_sent_images(session_id, images)
         )
-        self._image_tasks.add(writer)
-        writer.add_done_callback(self._image_tasks.discard)
-        writer.add_done_callback(
-            lambda finished: self._log_sent_image_write_result(session_id, finished)
-        )
+        self.track_image_task(session_id, writer)
 
     async def _writer_of_sent_images(self, session_id: str, images: list) -> None:
         """等图片描述就绪，按发送顺序把描述或占位写进本会话最后一条 bot 发言。"""
@@ -451,16 +447,6 @@ class ReplyEvents:
         await append_sent_image_blocks(
             self.context.conversation_manager, session_id, blocks
         )
-
-    @staticmethod
-    def _log_sent_image_write_result(session_id: str, task: asyncio.Task) -> None:
-        """后台任务异常不该静默丢弃，记一条即可。"""
-        if task.cancelled():
-            return
-        try:
-            task.result()
-        except Exception as e:
-            logger.warning(f"[MaiBot] 补写已发送图片失败: {e} session={session_id}")
 
     async def _send_typo_correction(self, event: AstrMessageEvent, index: int) -> None:
         """补发 `index` 段对应的错别字纠正消息。
