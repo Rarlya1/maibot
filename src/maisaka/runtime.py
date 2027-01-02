@@ -527,7 +527,7 @@ class MaisakaHeartFlowChatting:
             self._message_debounce_was_enabled = enabled
         if mode == "off":
             return
-        if message.is_notify or message.is_bot:
+        if message.is_notify or message.is_command or message.is_bot:
             return
         kind, length = get_message_shape(event)
         timing = global_config.chat.reply_timing
@@ -550,7 +550,7 @@ class MaisakaHeartFlowChatting:
             logger.debug(
                 f"{self.log_prefix} 消息防抖：档位={mode_label}，规则={reason}，"
                 f"剩余等待={max(0.0, deadline - time.monotonic()):.3f} 秒，"
-                f"待处理={len(self.pending) + 1} 条，消息编号={message.message_id}"
+                f"待处理={self._get_pending_message_count() + 1} 条，消息编号={message.message_id}"
             )
 
     def _enter_stop_state(self) -> None:

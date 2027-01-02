@@ -1140,7 +1140,15 @@ class MaisakaReasoningEngine:
 
     @staticmethod
     def _truncate_tool_record_text(text: str, max_length: int = 180) -> str:
-        """截断工具记录中的展示文本，对齐上游 `_truncate_tool_record_text()`。"""
+        """截断工具记录中的展示文本。
+
+        Args:
+            text: 原始文本。
+            max_length: 最长保留字符数。
+
+        Returns:
+            str: 截断后的文本。
+        """
 
         normalized_text = text.strip()
         if len(normalized_text) <= max_length:
@@ -1433,15 +1441,14 @@ class MaisakaReasoningEngine:
             await self._hydrate_visual_components(message_sequence.components)
         return message_sequence
 
-    async def _hydrate_visual_components(self, planner_components: list[object]) -> None:
-        """在需要图片或表情二进制时按需回填，对齐上游 `_hydrate_visual_components()`。"""
-
-        load_tasks: list[asyncio.Task[None]] = []
+    async def _hydrate_visual_components(self, planner_components: List[object]) -> None:
+        """在 Maisaka 真正需要图片或表情时，按需回填二进制数据。"""
+        load_tasks: List[asyncio.Task[None]] = []
         for component in planner_components:
-            if isinstance(component, ImageComponent) and not component.binary_data and hasattr(component, "load_image_binary"):
+            if isinstance(component, ImageComponent) and not component.binary_data:
                 load_tasks.append(asyncio.create_task(component.load_image_binary()))
                 continue
-            if isinstance(component, EmojiComponent) and not component.binary_data and hasattr(component, "load_emoji_binary"):
+            if isinstance(component, EmojiComponent) and not component.binary_data:
                 load_tasks.append(asyncio.create_task(component.load_emoji_binary()))
 
         if not load_tasks:
@@ -1450,7 +1457,9 @@ class MaisakaReasoningEngine:
         results = await asyncio.gather(*load_tasks, return_exceptions=True)
         for result in results:
             if isinstance(result, Exception):
-                logger.warning(f"回填图片或表情二进制数据失败，Maisaka 将退化为文本占位: {result}")
+                logger.warning(
+                    f"回填图片或表情二进制数据失败，Maisaka 将退化为文本占位: {result}"
+                )
 
     async def _handle_tool_calls(
         self,

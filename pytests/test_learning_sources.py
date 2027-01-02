@@ -260,6 +260,20 @@ class LearningSourceTest(IsolatedAsyncioTestCase):
         self.assertIn("[id:2]", learner.provider.await_args.kwargs["contexts"][0]["content"])
         self.assertEqual(self.plugin.feature_store.list_expressions(CHAT)[0]["style"], "回聊")
 
+    async def test_expression_merges_normalized_style_without_replacing_human_review(self) -> None:
+        learner = self.plugin.expression_learner
+        learner.store.upsert_expression(CHAT, "告别", "使用回聊", checked=True, modified_by="user")
+        learner.provider = AsyncMock(return_value=json.dumps([{"situation": "告别", "style": "回聊", "id": "1"}]))
+        message = SessionMessage(session_id=CHAT, message_id="m", platform="Mock", message_info=MessageInfo(UserInfo("11", "甲")),
+                                 raw_message=MessageSequence([]).text("回聊"))
+        sync = AsyncMock()
+        with patch.object(global_config.expression, "use_vector_expression", True), patch.object(learner.vector_service, "sync_expressions", sync):
+            report = await learner.learn(CHAT, [message], reflect=False)
+        self.assertEqual((report.written, report.new), (1, 0))
+        row, = learner.store.list_expressions(CHAT)
+        self.assertEqual((row["style"], row["weight"], row["checked"], row["modified_by"]), ("使用回聊", 1.5, 1, "user"))
+        sync.assert_awaited_once_with([row])
+
     async def test_expression_request_skips_foreign_and_notify_and_keeps_self_context_only(self) -> None:
         learner = self.plugin.expression_learner
         learner.provider = AsyncMock(return_value=json.dumps([

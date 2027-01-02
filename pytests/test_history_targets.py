@@ -29,7 +29,7 @@ from maibot.src.maisaka.context.messages import ReferenceMessage, ReferenceMessa
 from maibot.src.maisaka.context.planner_messages import build_planner_user_prefix_from_session_message
 from maibot.src.maisaka.jargon_context_matcher import _extract_other_user_texts
 from maibot.src.maisaka.reply_supplement import ReplySupplementPlan, SupplementResources, resolve_supplement
-from maibot.src.maisaka.visual.chat_history_refresher import refresh_history_images
+from maibot.src.maisaka.visual.chat_history_refresher import refresh_chat_history_visual_placeholders
 from maibot.src.maisaka.visual.message_limiter import limit_latest_images_in_messages
 
 
@@ -82,15 +82,23 @@ class HistoryTargetTest(IsolatedAsyncioTestCase):
         ]}
         bindings = {"1": {"hashes": ["a", "a"]}}
         cached = Mock(return_value="猫[图片]")
-        updated, = refresh_history_images([item], bindings, cached)
+        updated, = refresh_chat_history_visual_placeholders([item], bindings, cached)
         self.assertEqual(str(updated).count(caption), 2)
         self.assertNotIn("_maibot_message_id", updated)
         self.assertEqual(len(item["content"]), 2)
-        again, = refresh_history_images([{**updated, "_maibot_message_id": "1"}], bindings, cached)
+        again, = refresh_chat_history_visual_placeholders([{**updated, "_maibot_message_id": "1"}], bindings, cached)
         self.assertEqual(again, updated)
         limited, = limit_latest_images_in_messages([updated], max_image_num=0)
         self.assertEqual(len(limited["content"]), 2)
         self.assertEqual(limited["content"][0]["text"], "[图片][图片]")
+
+    def test_history_refresh_never_binds_user_images_to_assistant(self) -> None:
+        item = {"role": "assistant", "_maibot_message_id": "1", "content": "[图片]"}
+        describe = Mock()
+        refreshed = refresh_chat_history_visual_placeholders([item], {"1": {"hashes": ["a"]}}, describe)
+        describe.assert_not_called()
+        self.assertEqual(refreshed, [{"role": "assistant", "content": "[图片]"}])
+        self.assertIn("_maibot_message_id", item)
 
     async def test_visible_user_only_and_no_duplicate(self) -> None:
         item = {"role": "user", "content": [{"type": "text", "text": t} for t in (

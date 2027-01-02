@@ -371,6 +371,7 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
         extras = {}
         event.set_extra.side_effect = extras.__setitem__
         event.get_extra.side_effect = extras.get
+        event.get_platform_name.return_value = "adapter"
         event.get_self_id.return_value = "99"
         event.get_group_id.return_value = "group"
         event.get_sender_name.return_value = "甲"
@@ -407,6 +408,7 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
                                    "value_text": "甲最喜欢打羽毛球", "authority": "direct_user"}])
         metadata = json.loads(store.query("SELECT metadata FROM paragraphs")[0]["metadata"])
         self.assertEqual(metadata["evidence_message_ids"], ["actual"])
+        self.assertEqual((metadata["platform"], metadata["session_id"]), ("adapter", GROUP))
         claim_id = store.query("SELECT claim_id FROM fact_claims")[0]["claim_id"]
         result = await self.service.fact_admin(
             action="update", claim_id=claim_id, authority="summary_derived", stability="uncertain",
@@ -424,7 +426,7 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
 
     def test_direct_person_fact_requires_same_sender_stream_and_quote(self) -> None:
         message = SessionMessage(
-            message_id="m1", platform=GROUP, message_info=MessageInfo(UserInfo("11", "甲")),
+            message_id="m1", platform="adapter", session_id=GROUP, message_info=MessageInfo(UserInfo("11", "甲")),
             processed_plain_text="我喜欢猫。",
         )
         common = {

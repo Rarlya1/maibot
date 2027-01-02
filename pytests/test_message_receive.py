@@ -260,6 +260,18 @@ class MessageReceiveTest(IsolatedAsyncioTestCase):
         self.assertFalse(entry["_skip"])
         self.assertEqual(entry["text"], "改写后正文")
 
+    def test_command_alias_respects_disabled_sessions_and_regex_priority(self) -> None:
+        service = self.plugin.component_query_service
+        executor = AsyncMock()
+        info = CommandInfo("local", "probe", re.compile(r"^/probe (?P<name>\w+)$"), executor, aliases=("/probe", "探针"))
+        service.commands["local.probe"] = info
+        self.assertEqual(service.find_command_by_text("/probe 示例")[1], {"name": "示例"})
+        self.assertEqual(service.find_command_by_text("探针 示例", "A"), (executor, {}, info))
+        info.disabled_sessions.add("A")
+        self.assertIsNone(service.find_command_by_text("探针 示例", "A"))
+        info.enabled = False
+        self.assertIsNone(service.find_command_by_text("/probe 示例", "B"))
+
     async def test_registered_command_precedes_ban_and_never_enters_memory(self) -> None:
         self.plugin.message_filter = MessageFilter({"features_ban_words": "原话"})
         self.command.return_value = True

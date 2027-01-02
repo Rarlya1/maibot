@@ -188,13 +188,19 @@ class EmojiManager:
 
     # ========== 收集 ==========
 
-    async def ensure_emoji_saved(self, emoji_bytes: bytes, *, emoji_hash: Optional[str] = None) -> str:
+    async def ensure_emoji_saved(
+        self,
+        emoji_bytes: bytes,
+        *,
+        emoji_hash: Optional[str] = None,
+    ) -> str:
         """先缓存表情包文件与数据库记录，确保后续可按 hash 回填。"""
         if not _is_collected_emoji_size_allowed(len(emoji_bytes)):
             max_size_mb = global_config.emoji.max_emoji_size_mb
             raise ValueError(f"表情包大小超过收集上限 {max_size_mb:g} MB，跳过缓存")
 
         hash_str = (emoji_hash or hashlib.sha256(emoji_bytes).hexdigest())[:32]
+
         save_lock = self._emoji_save_locks.setdefault(hash_str, asyncio.Lock())
         async with save_lock:
             return await self._ensure_emoji_saved_locked(emoji_bytes, hash_str)
@@ -225,16 +231,31 @@ class EmojiManager:
         return hash_str
 
     def _schedule_description_build(self, emoji_hash: str) -> None:
-        """调度表情包描述后台构建任务，对齐上游 `_schedule_description_build()`。"""
-        if self.describer is None or emoji_hash in self._pending_description_tasks:
+        """调度表情包描述后台构建任务。
+
+        Args:
+            emoji_hash: 表情包哈希值。
+        """
+        if self.describer is None:
+            logger.info("未配置 VLM 模型，跳过表情包后台识别任务")
             return
+
+        if emoji_hash in self._pending_description_tasks:
+            return
+
         task = asyncio.create_task(self._build_description_in_background(emoji_hash))
         self._pending_description_tasks[emoji_hash] = task
         task.add_done_callback(lambda finished_task: self._finalize_description_build(emoji_hash, finished_task))
 
-    def _finalize_description_build(self, emoji_hash: str, task: asyncio.Task) -> None:
-        """回收表情包描述后台构建任务，对齐上游 `_finalize_description_build()`。"""
-        self._pending_description_tasks.pop(emoji_hash, None)
+    def _finalize_description_build(self, emoji_hash: str, task: asyncio.Task[None]) -> None:
+        """回收表情包描述后台构建任务。
+
+        Args:
+            emoji_hash: 表情包哈希值。
+            task: 已完成的后台任务。
+        """
+        if self._pending_description_tasks.get(emoji_hash) is task:
+            self._pending_description_tasks.pop(emoji_hash)
         if task.cancelled():
             return
         try:
@@ -276,24 +297,15 @@ class EmojiManager:
             tags = [*record["emotion_tags"], *record["content_tags"]]
             return "、".join(tags), list(record["emotion_tags"])
         if emoji_bytes is None:
+            if wait_for_build and normalized_hash in self._pending_description_tasks:
+                return await self.await_description(normalized_hash)
             return None
         saved_hash = await self.ensure_emoji_saved(emoji_bytes, emoji_hash=normalized_hash)
         if not saved_hash:
             return None
         if not wait_for_build:
             return None
-        pending = self._pending_description_tasks.get(saved_hash)
-        if pending is not None:
-            await pending
-        else:
-            current = self.store.get_emoji(saved_hash)
-            if current and await self.build_emoji_description(current):
-                schedule_emoji_index(self, saved_hash)
-        refreshed = self.store.get_emoji(saved_hash)
-        if not refreshed or not (refreshed["emotion_tags"] or refreshed["content_tags"]):
-            return None
-        tags = [*refreshed["emotion_tags"], *refreshed["content_tags"]]
-        return "、".join(tags), list(refreshed["emotion_tags"])
+        return await self.await_description(saved_hash)
 
     async def await_description(self, emoji_hash: str) -> Optional[Tuple[str, List[str]]]:
         """等一张表情包的后台描述构建结束，返回缓存里的描述与情绪标签。
@@ -307,7 +319,7 @@ class EmojiManager:
             return None
         pending = self._pending_description_tasks.get(normalized_hash)
         if pending is not None:
-            await asyncio.gather(pending, return_exceptions=True)
+            await asyncio.shield(pending)
         record = self.get_emoji_by_hash_from_db(normalized_hash)
         if not record or not (record["emotion_tags"] or record["content_tags"]):
             return None

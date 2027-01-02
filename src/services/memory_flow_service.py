@@ -56,38 +56,71 @@ class PersonFactWritebackService:
         self._reverify_task = asyncio.create_task(self._historical_reclassify_loop(), name="person_fact_reverification")
 
     async def _historical_reclassify_loop(self) -> None:
-        cursor = ""
-        try:
-            while not self._stopping:
-                report = await reclassify_historical_person_facts(self.service, cursor)
-                if not report["has_more"]:
-                    return
-                cursor = report["next_cursor"]
-                await asyncio.sleep(0.1)
-        except Exception:
-            logger.exception("历史人物事实重验失败")
+        """后台分批恢复旧自动提取事实的分类，持久化游标以支持重启续跑。"""
+
+        state_path = self._path.parent / "person_fact_classification_cursor.json"
+        await asyncio.sleep(5)
+        while not self._stopping:
+            try:
+                if not global_config.a_memorix.integration.person_fact_writeback_enabled:
+                    await asyncio.sleep(30)
+                    continue
+                if await run_sync_work(state_path.exists):
+                    state = json.loads(await run_sync_work(state_path.read_text, encoding="utf-8"))
+                else:
+                    state = {}
+                if not isinstance(state, dict):
+                    raise ValueError("历史人物事实分类进度文件格式错误")
+                cursor = str(state.get("cursor", "") or "")
+                result = await reclassify_historical_person_facts(self.service, cursor=cursor, limit=50)
+                next_cursor = str(result["next_cursor"]) if result["has_more"] else ""
+                temporary_path = state_path.with_suffix(".json.tmp")
+                progress = {
+                    "cursor": next_cursor,
+                    "processed_total": int(state.get("processed_total", 0)) + int(result["processed"]),
+                    "promoted_total": int(state.get("promoted_total", 0)) + int(result["promoted"]),
+                    "updated_at": time.time(),
+                }
+                await run_sync_work(temporary_path.write_text, json.dumps(progress, ensure_ascii=False), encoding="utf-8")
+                await run_sync_work(temporary_path.replace, state_path)
+                if int(result["promoted"]):
+                    logger.info(f"历史人物事实分类完成一批：晋升 {result['promoted']} 条")
+                if result["has_more"]:
+                    await asyncio.sleep(1)
+                else:
+                    await asyncio.sleep(24 * 3600)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"历史人物事实分类失败: {exc}", exc_info=True)
+                await asyncio.sleep(60)
 
     def evidence_window(
         self, session_id: str, message_id: str, message: Optional[SessionMessage] = None, text: str = "",
     ) -> List[SessionMessage]:
         """仅保留会话内最近八条授权发言，重复投递不能改变原始证据。"""
         with closing(sqlite3.connect(self._path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS person_fact_messages (
                 session_id TEXT, message_id TEXT, sender_id TEXT, sender_name TEXT, body TEXT,
-                PRIMARY KEY(session_id, message_id))""")
+                platform TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id, message_id))""")
+            if not any(column[1] == "platform" for column in db.execute("PRAGMA table_info(person_fact_messages)")):
+                db.execute("ALTER TABLE person_fact_messages ADD COLUMN platform TEXT NOT NULL DEFAULT ''")
             if message is not None:
-                db.execute("INSERT OR IGNORE INTO person_fact_messages VALUES (?,?,?,?,?)",
-                           (session_id, message_id, message.sender_id, message.sender_name, text))
+                db.execute("""INSERT OR IGNORE INTO person_fact_messages
+                    (session_id, message_id, sender_id, sender_name, body, platform) VALUES (?,?,?,?,?,?)""",
+                           (session_id, message_id, message.sender_id, message.sender_name, text, message.platform))
                 db.execute("""DELETE FROM person_fact_messages WHERE session_id=? AND rowid NOT IN (
                     SELECT rowid FROM person_fact_messages WHERE session_id=? ORDER BY rowid DESC LIMIT 8)""",
                            (session_id, session_id))
                 return []
-            rows = db.execute("""SELECT message_id,sender_id,sender_name,body FROM person_fact_messages
+            rows = db.execute("""SELECT message_id,sender_id,sender_name,body,platform FROM person_fact_messages
                 WHERE session_id=? AND rowid <= (SELECT rowid FROM person_fact_messages
                 WHERE session_id=? AND message_id=?) ORDER BY rowid""", (session_id, session_id, message_id))
-            return [SessionMessage(platform=session_id, message_id=mid, processed_plain_text=body,
+            return [SessionMessage(platform=platform, session_id=session_id, message_id=mid, processed_plain_text=body,
                                    message_info=MessageInfo(UserInfo(uid, name)))
-                    for mid, uid, name, body in rows if self.service.plugin.memory_scope.allowed(session_id, uid)]
+                    for mid, uid, name, body, platform in rows
+                    if self.service.plugin.memory_scope.allowed(session_id, uid)]
 
     async def shutdown(self) -> None:
         self._stopping = True
@@ -165,7 +198,7 @@ class PersonFactWritebackService:
         async with self.service.use_kernel() as kernel:
             identity = await run_sync_work(
                 observe_identity, kernel.metadata_store, platform=session_id, user_id=target.sender_id,
-                aliases=[target.sender_name], group_id=group_id,
+                aliases=[target.sender_name], group_id=group_id, message_platform=target.platform,
             )
         person_id = identity["person_id"]
         person_name = identity["canonical_name"]
@@ -201,7 +234,8 @@ class PersonFactWritebackService:
                 external_id=f"person_fact:{person_id}:{payload_fingerprint}", source_type="person_fact",
                 text=fact, chat_id=session_id, person_ids=[person_id], participants=[person_name], tags=["person_fact"],
                 metadata={
-                    "platform": session_id, "person_id": person_id, "person_name": person_name,
+                    "platform": source.platform, "session_id": session_id,
+                    "person_id": person_id, "person_name": person_name,
                     "writeback_source": "memory_flow_service", "evidence_source": "user_supported",
                     "evidence_message_ids": [source.message_id],
                     "fact_claim": {"authority": "direct_user", "stability": "stable", "profile_section": "stable_facts"},

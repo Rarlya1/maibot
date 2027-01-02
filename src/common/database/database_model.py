@@ -15,11 +15,10 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional
-
 from sqlalchemy import Column, DateTime, Enum as SQLEnum, Float, Index, LargeBinary, String, Text
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
+from typing import Optional
 
 # 独立的 registry：`SQLModel.metadata` 是整个进程共享的全局对象，插件重载时
 # `sys.modules` 里的 `maibot.*` 会被清掉，但 sqlmodel 的全局 metadata 不受影响，
@@ -216,32 +215,6 @@ class Jargon(DBModel, table=True):
     updated_timestamp: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime, index=True))
 
 
-# 运行期索引：与上游 `ensure_runtime_performance_indexes()` 中与黑话相关的两条一致。
-# 上游依赖它让「按出现次数取前 N 条」走索引而不是全表排序。
-Index(
-    "ix_jargons_status_count_id",
-    Jargon.__table__.c.is_jargon,
-    Jargon.__table__.c.count.desc(),
-    Jargon.__table__.c.id.desc(),
-)
-Index(
-    "ix_jargons_complete_count_id",
-    Jargon.__table__.c.is_complete,
-    Jargon.__table__.c.count.desc(),
-    Jargon.__table__.c.id.desc(),
-)
-
-__all__ = [
-    "BinaryData",
-    "Expression",
-    "ImageType",
-    "Images",
-    "Jargon",
-    "JargonCreatedBy",
-    "ModifiedBy",
-]
-
-
 class PersonInfo(DBModel, table=True):
     """存储个人信息的模型"""
 
@@ -271,3 +244,9 @@ class PersonInfo(DBModel, table=True):
         default=None, sa_column=Column(DateTime, nullable=True)
     )  # 首次认识时间
     last_known_time: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True))  # 最后认识时间
+
+
+__all__ = [
+    "BinaryData", "ChatSession", "Expression", "Images", "ImageType", "Jargon", "JargonCreatedBy",
+    "Messages", "ModifiedBy", "PersonInfo",
+]

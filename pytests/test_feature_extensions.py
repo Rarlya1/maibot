@@ -19,12 +19,18 @@ from maibot.src.chat.message_receive.message import MessageInfo, SessionMessage,
 from maibot.src.chat.replyer import expression_vector_index as index_module
 from maibot.src.chat.replyer.expression_vector_index import IndexedExpression, l2_normalize
 from maibot.src.common.data_models.message_component_data_model import MessageSequence
+from maibot.src.common.feature_hooks import FeatureHooks
+from maibot.src.common.utils.utils_config import ChatConfigUtils
+from maibot.src.config import config
 from maibot.src.config.config import global_config
+from maibot.src.config.official_configs import GlobalConfig, TalkRuleGroup, TalkRuleGroups, TalkRulesItem
 from maibot.src.learners.expression_learner import ExpressionLearner
-from maibot.src.learners.jargon_learner import JargonLearner
+from maibot.src.learners.jargon_learner import JargonLearner, JargonLearningSourceItem
 from maibot.src.maisaka.context.image_attachment import resolve_context_image
 from maibot.src.maisaka.context.planner_history import planner_history
 from maibot.src.maisaka.chat_loop_service import build_decision_context
+from maibot.src.plugin_runtime.host.hook_dispatcher import HookAbortedError, HookHandlerExecutionResult
+from maibot.src.plugin_runtime.host.hook_spec_registry import HookSpec
 from maibot.src.services.embedding_service import EmbeddingService
 from maibot.src.services.expression_vector_service import ExpressionVectorService
 from maibot.src.services.memory_flow_service import PersonFactWritebackService
@@ -310,6 +316,91 @@ class FeatureExtensionsTest(IsolatedAsyncioTestCase):
         for source in ("", "  ", None, 7):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, "msg_id 或 media_index"):
                 await resolve_context_image(turn, source)
+
+    def test_chat_prompt_scope_and_compound_target(self) -> None:
+        with patch.object(config, "global_config", GlobalConfig()):
+            snapshot = config.reload({"features_chat_prompts": [
+                "* | 通用", "123 | 数字", "Mock:GroupMessage:a:123 | 左|右", "Mock:FriendMessage:a:123 | 私聊",
+            ]})
+        with patch.object(global_config, "chat", snapshot.chat):
+            self.assertEqual(ChatConfigUtils.get_chat_prompts_for_chat("Mock:GroupMessage:123"), ["通用", "数字"])
+            self.assertEqual(ChatConfigUtils.get_chat_prompts_for_chat("Mock:GroupMessage:a:123"), ["通用", "左|右"])
+            self.assertEqual(ChatConfigUtils.get_chat_prompts_for_chat("Mock:FriendMessage:a:123"), ["通用", "私聊"])
+            self.assertEqual(ChatConfigUtils.get_chat_prompts_for_chat("Other:GroupMessage:a:123"), ["通用"])
+
+    def test_talk_rule_uses_only_active_group(self) -> None:
+        groups = TalkRuleGroups(active_group="B", groups=[
+            TalkRuleGroup("A", [TalkRulesItem(platform="Mock", item_id="1", value=0.1)]),
+            TalkRuleGroup("B", [TalkRulesItem(value=0.2), TalkRulesItem(platform="Mock", value=0.3),
+                                TalkRulesItem(platform="Mock", item_id="1", value=0.4)]),
+        ])
+        with patch.object(global_config.chat.reply_timing, "talk_rule_groups", groups):
+            self.assertEqual(ChatConfigUtils.get_talk_value("Mock:GroupMessage:1"), 0.4)
+            self.assertEqual(ChatConfigUtils.get_talk_value("Mock:GroupMessage:2"), 0.3)
+            self.assertEqual(ChatConfigUtils.get_talk_value("other:GroupMessage:2"), 0.2)
+        with self.assertRaises(ValueError):
+            TalkRuleGroups(active_group="absent")
+
+    async def test_named_hook_aggregation_and_abort_reason(self) -> None:
+        hooks = FeatureHooks()
+        hooks.register_hook_spec(HookSpec(name="probe", parameters_schema={"v": {"type": "integer"}}))
+        abort = AsyncMock(return_value=HookHandlerExecutionResult(
+            handler_name="abc.stop", plugin_id="abc", action="abort", custom_result={"reason": " skip "},
+        ))
+        skipped = AsyncMock()
+        hooks.listeners["probe"].extend([AsyncMock(return_value={"v": 2}), abort, skipped])
+        result = await hooks.invoke_hook(" probe ", v=1)
+        abort.assert_awaited_once_with(v=2)
+        skipped.assert_not_awaited()
+        self.assertEqual(result.custom_results, [{"reason": " skip "}])
+        with self.assertRaises(HookAbortedError) as ctx:
+            result.raise_if_aborted()
+        self.assertEqual(ctx.exception.to_dict(), {"hook_name": "probe", "handler_name": "abc.stop", "reason": "skip"})
+
+    def test_jargon_source_uses_original_identity(self) -> None:
+        message = SessionMessage(platform="adapter", session_id="A", message_id="m", message_info=MessageInfo(UserInfo("1", "甲")))
+        item = JargonLearningSourceItem(message, '<message id="8" user="乙">真实内容')
+        self.assertEqual(JargonLearner._build_learning_source_content(2, item), '<message id="2" user="甲">\n真实内容')
+
+    async def test_fact_reverification_resumes_and_commits_progress(self) -> None:
+        folder = self.root / "a-memorix"
+        folder.mkdir()
+        state = folder / "person_fact_classification_cursor.json"
+        state.write_text('{"cursor":"claim-9","processed_total":9,"promoted_total":2}', encoding="utf-8")
+        service = SimpleNamespace(plugin=SimpleNamespace(data_dir=self.root))
+        writer = PersonFactWritebackService(service)
+
+        async def batch(*args, **kwargs):
+            writer._stopping = True
+            return {"processed": 5, "promoted": 1, "next_cursor": "claim-14", "has_more": True}
+
+        module = "maibot.src.services.memory_flow_service"
+        with (
+            patch.object(global_config.a_memorix.integration, "person_fact_writeback_enabled", True),
+            patch(module + ".asyncio.sleep", new_callable=AsyncMock),
+            patch(module + ".reclassify_historical_person_facts", side_effect=batch) as classify,
+        ):
+            await writer._historical_reclassify_loop()
+        classify.assert_awaited_once_with(service, cursor="claim-9", limit=50)
+        progress = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual((progress["cursor"], progress["processed_total"], progress["promoted_total"]), ("claim-14", 14, 3))
+        self.assertFalse(state.with_suffix(".json.tmp").exists())
+
+    def test_existing_fact_evidence_keeps_session_during_schema_upgrade(self) -> None:
+        folder = self.root / "a-memorix"
+        folder.mkdir()
+        with closing(sqlite3.connect(folder / "pending.sqlite3")) as db, db:
+            db.execute("""CREATE TABLE person_fact_messages (
+                session_id TEXT, message_id TEXT, sender_id TEXT, sender_name TEXT, body TEXT,
+                PRIMARY KEY(session_id, message_id))""")
+            db.execute("INSERT INTO person_fact_messages VALUES ('A','old','1','甲','正文')")
+        writer = PersonFactWritebackService(SimpleNamespace(plugin=SimpleNamespace(data_dir=self.root, memory_scope=MagicMock())))
+        old, = writer.evidence_window("A", "old")
+        self.assertEqual((old.session_id, old.platform, old.processed_plain_text), ("A", "", "正文"))
+        message = SessionMessage(platform="adapter", session_id="A", message_id="m", message_info=MessageInfo(UserInfo("1", "甲")))
+        writer.evidence_window("A", "m", message, "新正文")
+        new = writer.evidence_window("A", "m")[-1]
+        self.assertEqual((new.session_id, new.platform, new.processed_plain_text), ("A", "adapter", "新正文"))
 
     async def test_fact_history_three_sources_no_future(self) -> None:
         (self.root / "a-memorix").mkdir()

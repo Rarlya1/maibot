@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 import asyncio
 import time
 
@@ -46,7 +46,7 @@ from .context.messages import (
     build_context_items_from_history_entry,
 )
 from .context.planner_history import planner_history
-from .visual.chat_history_refresher import refresh_history_images
+from .visual.chat_history_refresher import refresh_chat_history_visual_placeholders
 from .mode_policy import build_consecutive_wait_reminders
 from .planner_action_judge import PlannerActionJudgment, complete_missing_planner_action
 from .scenes.base import ChatScene
@@ -260,7 +260,7 @@ async def build_decision_context(
         from ..chat.image_system.image_manager import ImageManager
 
         previous = await asyncio.to_thread(
-            refresh_history_images, previous, records, ImageManager.get_cached_image_description,
+            refresh_chat_history_visual_placeholders, previous, records, ImageManager.get_cached_image_description,
         )
     if chat_history is not None:
         chat_history[:] = [previous[i] for i in chat_indices]
@@ -393,11 +393,19 @@ class MaisakaChatLoopService:
         return self.persona_styles.behavior_style() if self.persona_styles is not None else ""
 
     @staticmethod
-    def _coerce_int(value: object, default: int = 0) -> int:
-        """将任意值安全转换为整数，对齐上游 `_coerce_int()`。"""
+    def _coerce_int(value: Any, default: int = 0) -> int:
+        """将任意值安全转换为整数。
+
+        Args:
+            value: 待转换的输入值。
+            default: 转换失败时的默认值。
+
+        Returns:
+            int: 转换后的整数结果。
+        """
 
         try:
-            return int(value)  # type: ignore[arg-type]
+            return int(value)
         except (TypeError, ValueError):
             return default
 

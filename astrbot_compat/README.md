@@ -150,9 +150,9 @@ runner 直连 provider，因此在本层转出同一异常类型并自行重试�
 
 `ReceiveEvents` 展开转发、准备语音文件、暂存原图、收集表情、按名单攒学习批次，并构造 Planner entry。`image_processor.py` 负责从宿主取图和描述回填。迁移等待、Hook、过滤、会话登记和回执关联在 `src/chat/message_receive/bot.py`，不把宿主事件留在聊天流中。
 
-`plugin.feature_store.hooks.listeners` 的 `chat.receive.before_process` 与 `chat.receive.after_process` 回调顺序处理消息副本。回调可修改组件或处理后正文，返回 `False` 只中止 MaiBot。作者、路由和到达时间以入口为准。
+`plugin.feature_store.hooks.listeners` 的 `chat.receive.before_process` 与 `chat.receive.after_process` 回调顺序处理消息副本。回调可修改组件或处理后正文，返回 `False` 只中止 MaiBot。作者、路由和到达时间以入口为准。命名 Hook 由 `HookDispatcher` 串行分发，也可返回 `HookHandlerExecutionResult`，使用 `modified_kwargs` 更新参数、`custom_result` 附带结果、`action="abort"` 和 `custom_result.reason` 标明中止及原因。
 
-`plugin.component_query_service.commands` 只容纳显式注册的 `CommandInfo`，默认空、默认要求管理员。宿主命令优先且不二次执行。实例命令执行器接收 `message`、`plugin_config`、`matched_groups`，返回 `(success, response, intercept_message_level)`，自行处理回复。`chat.command.before_execute` 可中止或改写捕获组；`chat.command.after_execute` 可返回字典调整 `continue_process` 等结果字段。命令不参与学习、记忆及原文归档。
+`plugin.component_query_service.commands` 只容纳显式注册的 `CommandInfo`，默认空、默认要求管理员。宿主命令优先且不二次执行。实例内先检查启用状态和会话限制；同一命令先试正则，再试 `aliases` 的前缀匹配，别名命中时捕获组为空。实例命令执行器接收 `message`、`plugin_config`、`matched_groups`，返回 `(success, response, intercept_message_level)`，自行处理回复。`chat.command.before_execute` 可中止或改写捕获组；`chat.command.after_execute` 可返回字典调整 `continue_process` 等结果字段。命令不参与学习、记忆及原文归档。
 
 ### `event/message_adapter.py` — 消息组件 → 可见文本
 

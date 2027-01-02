@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
+import asyncio
 import hashlib
 
 from maibot.astrbot_compat.event.message_adapter import compose_message_text, face_text, raw_face_payloads
@@ -117,6 +118,30 @@ class IncomingEmojiTest(IsolatedAsyncioTestCase):
         self.assertIsNone(await manager.get_emoji_description(emoji_bytes=payload, wait_for_build=False))
         self.assertEqual(await manager.await_description(hashlib.sha256(payload).hexdigest()), ("疑惑、狗", ["疑惑"]))
         self.assertEqual(describer.await_count, 1)
+
+    async def test_cancelled_waiter_does_not_cancel_shared_emoji_description(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = MemoryStore(root / "features.db")
+        self.addCleanup(store.close)
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def describe(*args, **kwargs):
+            started.set()
+            await finish.wait()
+            return '{"is_emoji":true,"emotion_tags":["疑惑"],"content_tags":["狗"]}'
+
+        manager = EmojiManager(store, root / "cache", describer=describe)
+        self.addAsyncCleanup(manager.shutdown)
+        payload = _png("green")
+        digest = hashlib.sha256(payload).hexdigest()
+        task = asyncio.create_task(manager.get_emoji_description(emoji_bytes=payload))
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        finish.set()
+        self.assertEqual(await manager.get_emoji_description(emoji_hash=digest), ("疑惑、狗", ["疑惑"]))
 
     async def test_only_tagged_images_are_emoji_and_order_is_preserved(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))

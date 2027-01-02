@@ -405,7 +405,7 @@ class JargonMiner:
                         comparison_result = dict(parsed_comparison)
                         is_similar = comparison_result["is_similar"]
                         is_jargon = not is_similar  # 如果相似，说明不是黑话；如果有差异，说明是黑话
-                        inferred_meaning = meaning1[:200]
+                        inferred_meaning = meaning1
                         finalized_meaning = inferred_meaning if is_jargon else previous_meaning
                         result = {"meaning": finalized_meaning, "is_jargon": is_jargon}
                         self._inference_cache[key] = result.copy()

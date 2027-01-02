@@ -20,6 +20,7 @@ from .learning_text import extract_learning_text
 
 
 logger = get_logger("jargon_learner")
+MESSAGE_OPEN_TAG_PATTERN = re.compile(r"^<message\b(?P<attrs>[^>]*)>", re.IGNORECASE | re.DOTALL)
 
 
 def _is_learnable_session_message(message: "SessionMessage") -> bool:
@@ -121,7 +122,7 @@ class JargonLearner:
         user_info = original.message_info.user_info
         user_name = escape(user_info.user_nickname or user_info.user_id, quote=True)
         prefix = f'<message id="{source_id}" user="{user_name}">\n'
-        body = source_item.content.strip()
+        body = MESSAGE_OPEN_TAG_PATTERN.sub("", source_item.content.strip(), count=1).strip()
         return prefix + body
 
     def _build_multi_learning_messages(

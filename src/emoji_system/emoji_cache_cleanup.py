@@ -176,6 +176,7 @@ def _get_tracked_emoji_paths(manager: "EmojiManager") -> Set[Path]:
 def _cleanup_orphan_emoji_files(
     manager: "EmojiManager", *, cutoff_time: datetime, batch_size: int
 ) -> EmojiCacheCleanupResult:
+    """清理表情包目录中既未登记、也未注册的过期孤立文件。"""
     result = EmojiCacheCleanupResult()
     if not manager.emoji_dir.exists() or not manager.emoji_dir.is_dir():
         return result
@@ -222,6 +223,7 @@ def _cleanup_unregistered_no_file_records(
     cutoff_time: datetime,
     batch_size: int,
 ) -> EmojiCacheCleanupResult:
+    """删除超过保留期且文件仍不存在的未注册记录。"""
     result = EmojiCacheCleanupResult()
     processed_records = 0
 

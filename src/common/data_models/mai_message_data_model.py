@@ -2,9 +2,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional
 import json
-import ormsgpack
 
 from ..database.database_model import Messages
+from ..utils.utils_message import MessageUtils
 from . import BaseDatabaseDataModel
 from .message_component_data_model import MessageSequence
 
@@ -94,7 +94,7 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
         obj.reply_frequency = db_record.reply_frequency
         obj.session_id = db_record.session_id
         obj.processed_plain_text = db_record.processed_plain_text or ""
-        obj.raw_message = MessageSequence.from_dict(ormsgpack.unpackb(db_record.raw_content))
+        obj.raw_message = MessageUtils.from_db_record_msg_to_MaiSeq(db_record.raw_content)
         return obj
 
     def to_db_instance(self) -> Messages:
@@ -121,7 +121,7 @@ class MaiMessage(BaseDatabaseDataModel[Messages]):
             is_picture=self.is_picture,
             is_command=self.is_command,
             is_notify=self.is_notify,
-            raw_content=ormsgpack.packb(self.raw_message.to_dict()),
+            raw_content=MessageUtils.from_MaiSeq_to_db_record_msg(self.raw_message),
             processed_plain_text=self.processed_plain_text,
             additional_config=additional_config,
             reply_frequency=self.reply_frequency,

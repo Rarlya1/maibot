@@ -54,7 +54,7 @@ def verify_direct_person_fact(
     if not source_predicate or source_predicate != fact_predicate:
         return False
 
-    if message.is_bot or message.platform != session_id or message.message_id != evidence_message_id:
+    if message.is_bot or message.session_id != session_id or message.message_id != evidence_message_id:
         return False
     user_info = message.message_info.user_info if message.message_info else None
     user_id = user_info.user_id.strip() if user_info else ""

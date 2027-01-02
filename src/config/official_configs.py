@@ -120,15 +120,17 @@ class TalkRuleGroup:
 
 @dataclass
 class TalkRuleGroups:
-    """对齐上游 `TalkRuleGroups`。
+    """已保存的动态发言规则组。"""
 
-    上游按 `active_group` 在多组规则间切换；插件的规则来自设置页的一张表，
-    只有一组，因此不声明 `active_group`。
-    """
-
-    # 不移植：多组切换，插件只有一组
-    # active_group: str = "默认"
+    active_group: str = "default"
     groups: List[TalkRuleGroup] = field(default_factory=lambda: [TalkRuleGroup()])
+
+    def __post_init__(self) -> None:
+        names = [group.name for group in self.groups]
+        if any(not name.strip() or name != name.strip() for name in names) or len(names) != len(set(names)):
+            raise ValueError("动态发言规则组名称须非空、无首尾空白且唯一")
+        if self.active_group not in names:
+            raise ValueError(f"找不到启用的动态发言规则组：{self.active_group}")
 
 
 @dataclass

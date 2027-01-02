@@ -1,6 +1,6 @@
 # 上下游差异台账
 
-比较基准为 MaiBot 1.4.5（`478f671e`）。H 记录宿主接入和运行边界，P 记录插件策略及仍需说明的适配。编号保留，不代表待办顺序。旧 D 编号见[主文档](README.md)所列 `81a7733` 快照。
+比较基准为 MaiBot 1.4.5（`478f671e`）。H 记录宿主接入和运行边界，P 记录插件策略及仍需说明的适配。编号保留，不代表待办顺序。另见[12 个目录的同路径文件复核](source-size-review.md)。旧 D 编号见[主文档](README.md)所列 `81a7733` 快照。
 
 ## 一、宿主接入与运行边界
 
@@ -65,7 +65,7 @@
 | P29 | 跨阶段记录 | `main.py`、`astrbot_compat/utils/sent_messages.py` | `send_results` 从首段起逐项记录序号、片段、组件、引用、调用结果和出站 ID，`sent_message_ids` 只收集平台返回的编号。OneBot 事件使用当前回复的适配器发送回执；宿主主动唤醒等无编号路径不推断送达。补发失败保留前面成功项，停止本批和续判。不重放工具或模型。 | 否 |
 | P30 | 设置页分组 | `views/settings/config-groups.js` | `webui_config.items` 有 201 项，均命中 23 条分组规则之一。`configIndex()` 将 26 项提示词单列，其余 175 项分布在 8 个大区、22 个分组。顶层三个模型选择由宿主展示 | 否 |
 | P31 | 主动 Planner 强制选择工具 | `src/maisaka/reasoning_engine.py` | 上游依靠行动提示和动作判断器。插件主动模式指定 `tool_choice="required"`，可用 `reply`、`wait` 或其他工具。该要求不传给生成正文的 AstrBot 主流程 | 被动和轻量模式使用 `auto`，不单设开关 |
-| P32 | 人物事实写回 | `main.py`、`src/services/memory_flow_service.py` | 需启用长期记忆和自动写回。每会话保留最近 8 条符合条件的发言，读取时再核对权限；截至回复目标最多取 3 条同人发言作为事实证据。旧事实仅重验可归属的记录 | `memory_person_fact_writeback_enabled`，默认开启 |
+| P32 | 人物事实写回 | `main.py`、`src/services/memory_flow_service.py` | 需启用长期记忆和自动写回。每会话保留最近 8 条符合条件的发言，读取时再核对权限；截至回复目标最多取 3 条同人发言作为事实证据。证据按 `session_id` 校验归属，`platform` 保存适配器类型。旧事实仅重验可归属的记录，按批保存游标，扫描结束后每天复查 | `memory_person_fact_writeback_enabled`，默认开启 |
 | P33 | 正文模型的工具参考 | `reasoning_engine.py` → `runtime.py` → `handover.py` | `query_memory` 独立构造 `replyer_memory_reference`，含查询、实际检索模式、命中标题/类型及可读正文；跨会话来源和放宽条件单独标注，单次上限 2800 字。仅 Planner 预览包含原文回读编号。插件将本轮非控制工具的可读结果单独交给 AstrBot，去重后共用 5600 字临时预算。只附记忆检索条件、画像人物、图片与转发定位字段，失败回执标明失败；不转交宿主工具参数、思考、工具发现声明或历史工具链；`AstrBot 请求` 记录 `tool_result_chars`。 | 不单设开关 |
 | P34 | 人物定向记忆 | `builtin_tool/query_memory.py`、`memory_search_service.py` | 用户 ID 在平台内解析，显式昵称须在当前会话唯一解析，歧义或无匹配时报错。私聊省略人物时优先对端，未建立身份则不限定人物。按段落归属和人物绑定筛选，不把组合键用作实体名子串。仅在人物检索成功、未被过滤、无命中且有关键词时放宽检索，保留会话权限并明示不限定人物和时间 | 跟随长期记忆开关 |
 | P35 | 工具发现与回执 | `src/maisaka/tool_discovery.py`、`reasoning_engine.py`、`astrbot_compat/core/astrbot_tools.py` | 按当前窗口内配对的 `tool_search` 调用和回执恢复工具，兼容旧版 `## 名称`。精确名称加 1000 分，其余按名称、前缀和描述累计评分，按 `limit` 返回。每轮复核宿主工具池，不恢复禁用工具，不重复提供插件自己的记忆和画像工具。超时、MCP 错误、参数错误和执行异常按失败处理。未展开工具失败时提示通过 `tool_search` 查看参数，轻量模式只对目录内的工具提示。整理前省略内联媒体，图片仅本轮有效；关键词回读正文共用 2800 字预算 | `planner_host_tools_enabled`、`tool_result_condense_enabled` |

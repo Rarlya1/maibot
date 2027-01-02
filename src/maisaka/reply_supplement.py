@@ -9,10 +9,10 @@ import json
 from ...astrbot_compat.adapters.compaction import ResponseRequest
 from ...astrbot_compat.core.planner_tools import PlannerTurn
 from ...astrbot_compat.core.tooling import ToolSet
+from ..common.exceptions import OperationAbortedError
 from ..common.llm_json import validate_llm_json
 from ..common.logger import get_logger
 from ..common.prompt_i18n import load_prompt
-from ..llm_models.exceptions import ReqAbortException
 from ..llm_models.payload_content.context_item import ContextItemBuilder, RoleType
 from .context.image_attachment import ContextImage
 from .context.message_id_alias import to_display_message_id
@@ -195,7 +195,7 @@ async def _resolve_supplement_attachments(
                     emoji = await turn.runtime.tool_ctx.load_context_emoji(
                         resources.context_emojis[source_id], part.index if part.index is not None else 0,
                     )
-            except ReqAbortException:
+            except OperationAbortedError:
                 raise
             except Exception as exc:
                 logger.warning(
@@ -216,7 +216,7 @@ async def generate_reply_supplement(
     resources = SupplementResources.capture(turn)
     try:
         return await _generate_reply_supplement_once(snapshot, guidance, turn, tool_set, resources)
-    except ReqAbortException:
+    except OperationAbortedError:
         raise
     except Exception as exc:
         logger.warning(f"回复补充器生成失败，将重生成一次: session={turn.session_id}", exc_info=True)

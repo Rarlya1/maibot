@@ -6,16 +6,15 @@
 - `[[keyword_reaction]]` 的 `keyword_rules` / `regex_rules`：命中后给回复追加
   一段反应提示，作为生成回复的指令。
 
-两者规则形态相同，区别只在命中后的动作，因此放在同一模块。上游同一路径
-（`src/common/utils/utils_message.py`）是 `MessageUtils`，还包含消息与数据库
-互转、正文渲染等插件用不到的部分；这里只保留过滤与反应两段判定。正则非法时记
-warning 并跳过该条：MaiBot 会让启动失败，但插件不应因为一条配置写错就整个
-加载不起来，而静默忽略又会让人以为配置生效了。
+消息正文按组件序列存入 mai_messages；AstrBot 消息链的转换由事件入口处理。
+正则非法时记 warning 并跳过该条，避免单条配置阻止插件加载。
 """
 
 from typing import Optional, Tuple
+import ormsgpack as msgpack
 import re
 
+from ..data_models.message_component_data_model import MessageSequence
 from ..logger import get_logger
 
 logger = get_logger("common_utils_message")
@@ -49,6 +48,18 @@ def _compile(pattern: str, source: str) -> re.Pattern | None:
     except re.error as e:
         logger.warning(f"[MaiBot] 忽略非法正则（{source}）: {pattern} —— {e}")
         return None
+
+
+class MessageUtils:
+    @staticmethod
+    def from_db_record_msg_to_MaiSeq(raw_content: bytes) -> MessageSequence:
+        unpacked_data = msgpack.unpackb(raw_content)
+        return MessageSequence.from_dict(unpacked_data)
+
+    @staticmethod
+    def from_MaiSeq_to_db_record_msg(msg: MessageSequence) -> bytes:
+        dict_representation = msg.to_dict()
+        return msgpack.packb(dict_representation)
 
 
 class MessageFilter:

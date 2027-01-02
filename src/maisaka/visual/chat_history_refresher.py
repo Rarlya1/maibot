@@ -17,7 +17,7 @@ from ....astrbot_compat.utils.persist import QUOTED_MESSAGE_HEAD
 from .message_limiter import IMAGE_CONTENT_CLOSE, IMAGE_CONTENT_OPEN, IMAGE_DESCRIPTION, IMAGE_LIMIT_PLACEHOLDER
 
 
-def refresh_history_images(
+def refresh_chat_history_visual_placeholders(
     messages: List[dict],
     bindings: Dict[str, dict],
     describe: Callable[[str], str],
@@ -27,21 +27,25 @@ def refresh_history_images(
     `bindings` 为 `message_id -> {"hashes": [...]}`。`describe(hash)` 返回已缓存
     的描述或空串，本函数不触发模型调用、不修改入参消息。
     """
-    refreshed: List[dict] = []
-    for message in messages:
+    chat_history = list(messages)
+    for index, message in enumerate(chat_history):
         message_id = message.get("_maibot_message_id")
         if message_id is None:
-            refreshed.append(message)
             continue
         updated = {k: v for k, v in message.items() if k != "_maibot_message_id"}
+        chat_history[index] = updated
+        if message["role"] != "user":
+            continue
         hashes = bindings.get(message_id, {}).get("hashes", [])
+        if not hashes:
+            continue
         content = message["content"]
         texts = [content] if isinstance(content, str) else [
-            block["text"] for index, block in enumerate(content)
-            if block["type"] == "text" and (not index or not block["text"].startswith((QUOTED_MESSAGE_HEAD, "<system_reminder>")))
+            block["text"] for part_index, block in enumerate(content)
+            if block["type"] == "text" and (not part_index or not block["text"].startswith((QUOTED_MESSAGE_HEAD, "<system_reminder>")))
         ]
         joined = "\n".join(texts)
-        if hashes and IMAGE_DESCRIPTION.sub("", joined).count(IMAGE_LIMIT_PLACEHOLDER) == len(hashes):
+        if IMAGE_DESCRIPTION.sub("", joined).count(IMAGE_LIMIT_PLACEHOLDER) == len(hashes):
             existing = Counter(IMAGE_DESCRIPTION.findall(joined))
             additions = []
             for digest in hashes:
@@ -55,5 +59,4 @@ def refresh_history_images(
                 extra = "\n".join(additions)
                 updated["content"] = (content + "\n" + extra if isinstance(content, str)
                                       else [*content, {"type": "text", "text": extra}])
-        refreshed.append(updated)
-    return refreshed
+    return chat_history

@@ -10,7 +10,7 @@
 它们读到旧实例，因此热重载必须复用同一份 `GlobalConfig`。
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .official_configs import (
     AttentionDriftConfig,
@@ -113,18 +113,18 @@ def _rows(values: Dict[str, Any], key: str) -> List[List[str]]:
     return rows
 
 
-def _split_session_id(session_id: str) -> tuple[str, str, str]:
+def parse_session_id(session_id: Optional[str]) -> Tuple[str, str, str]:
     """把 umo 拆成 `(platform, item_id, rule_type)`。
 
     `qq:GroupMessage:12345` → `("qq", "12345", "group")`。取不到三段时整段当
-    `item_id`，`platform` 留空——上游匹配时 `platform` 为空视为「任意平台」。
+    `item_id`，`platform` 留空。目标 ID 内的冒号属于 ID 本身。
     """
-    parts = str(session_id or "").split(":")
+    parts = (session_id or "").split(":", 2)
     if len(parts) < 3:
         return "", str(session_id or "").strip(), ""
     platform = parts[0].strip()
     message_type = parts[1].strip().lower()
-    item_id = parts[-1].strip()
+    item_id = parts[2].strip()
     if message_type in _GROUP_TYPES:
         return platform, item_id, "group"
     if message_type in _PRIVATE_TYPES:
@@ -132,18 +132,14 @@ def _split_session_id(session_id: str) -> tuple[str, str, str]:
     return platform, item_id, ""
 
 
-parse_session_id = _split_session_id
-"""公开别名：`src/common/utils/utils_config` 与场景层都按同样的口径拆 umo。"""
-
-
 def _extra_prompt(fields: List[str]) -> ExtraPromptItem:
     """`会话ID | 提示词` → `ExtraPromptItem`。"""
-    platform, item_id, rule_type = _split_session_id(fields[0])
+    platform, item_id, rule_type = parse_session_id(fields[0])
     return ExtraPromptItem(
         platform=platform,
         item_id=item_id,
         rule_type=rule_type,
-        prompt=fields[1],
+        prompt=_SEPARATOR.join(fields[1:]),
     )
 
 
@@ -153,7 +149,7 @@ def _talk_rule(fields: List[str]) -> TalkRulesItem:
     值写错时按 0 处理：优先级更高的规则即使值非法也压住低优先级的规则，
     这条口径在上游同样由 `float()` 失败后回退体现。
     """
-    platform, item_id, rule_type = _split_session_id(fields[0])
+    platform, item_id, rule_type = parse_session_id(fields[0])
     try:
         value = min(1.0, max(0.0, float(fields[2])))
     except (IndexError, TypeError, ValueError):
@@ -171,7 +167,7 @@ def _talk_rule(fields: List[str]) -> TalkRulesItem:
 
 def _pause_rule(fields: List[str]) -> PrivateReplyPauseRule:
     """`会话ID | true|false` → `PrivateReplyPauseRule`。"""
-    platform, item_id, _ = _split_session_id(fields[0])
+    platform, item_id, _ = parse_session_id(fields[0])
     return PrivateReplyPauseRule(
         platform=platform,
         item_id=item_id,

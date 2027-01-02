@@ -10,6 +10,7 @@ from typing import Awaitable, Callable, List, Optional, Set, Tuple
 
 from ...astrbot_compat.adapters.learning import generate_response_with_context
 from ..chat.message_receive.message import SessionMessage
+from ..common.async_work import run_sync_work
 from ..common.data_models.message_component_data_model import MessageSequence, TextComponent
 from ..common.llm_json import parse_llm_json
 from ..common.logger import get_logger
@@ -217,6 +218,7 @@ class ExpressionLearner:
         # 自检只影响 `modified_by`，不影响 `checked`。对齐上游 `modified_by` 可空枚举。
         modified_by = "ai" if reflect else None
         written = set()
+        existing = await run_sync_work(self.store.list_expressions, learning_session_id)
         for item in items:
             if not await self.store.hooks.invoke(
                 "expression.learn.before_upsert", session_id=learning_session_id, item=item
@@ -227,20 +229,21 @@ class ExpressionLearner:
             ):
                 report.rejected += 1
                 continue
-            created = await self._upsert_expression_to_db(
+            created, identity = await self._upsert_expression_to_db(
                 item["situation"],
                 item["style"],
                 session_id=learning_session_id,
                 modified_by=modified_by,
+                existing=existing,
             )
             if created:
                 report.new += 1
             report.written += 1
-            written.add((item["situation"], item["style"]))
+            written.add(identity)
 
         if written and global_config.expression.use_vector_expression:
             await self.vector_service.sync_expressions([
-                row for row in self.store.list_expressions(learning_session_id)
+                row for row in await run_sync_work(self.store.list_expressions, learning_session_id)
                 if (row["situation"], row["style"]) in written
             ])
         logger.info(
@@ -391,24 +394,21 @@ class ExpressionLearner:
         return filtered_expressions
 
     # ====== DB 操作相关 ======
+    @staticmethod
     def _find_similar_expression(
-        self,
-        situation: str,
-        style: str,
-        *,
-        session_id: str,
-    ) -> Optional[Tuple[dict, float]]:
-        """在当前会话表达记录中查找完全一致的表达方式，对齐上游 `_find_similar_expression()`。"""
-
+        situation: str, style: str, *, existing: List[dict],
+    ) -> Optional[dict]:
+        """在当前会话的表达中查找规范化后完全一致的情景与风格。"""
         normalized_situation = situation.strip()
         normalized_style = normalize_expression_style_for_learning(style)
         if not normalized_situation or not normalized_style:
             return None
-        for row in self.store.list_expressions(session_id):
-            if normalize_expression_style_for_learning(str(row.get("style") or "")) != normalized_style:
+        for expression in existing:
+            expression_style = normalize_expression_style_for_learning(expression["style"])
+            if expression_style != normalized_style:
                 continue
-            if str(row.get("situation") or "").strip() == normalized_situation:
-                return row, 1.0
+            if expression["situation"].strip() == normalized_situation:
+                return expression
         return None
 
     async def _upsert_expression_to_db(
@@ -417,20 +417,18 @@ class ExpressionLearner:
         style: str,
         *,
         session_id: str,
-        checked: bool = False,
+        existing: List[dict],
         modified_by: Optional[str] = None,
-    ) -> bool:
-        """将表达方式写入数据库，存在时加权更新，不存在时新增；返回是否为新增行。"""
-
-        del checked  # `checked` 仅由人工审核维护，AI 学习保持 False
-        return bool(
-            self.store.upsert_expression(
-                session_id,
-                situation,
-                style,
-                modified_by=modified_by,
-            )
+    ) -> Tuple[bool, Tuple[str, str]]:
+        """将表达方式写入数据库，返回是否新增和向量索引使用的原始键。"""
+        expr = self._find_similar_expression(situation, style, existing=existing)
+        if expr:
+            # 只有完全一致的表达才会合并，保留原有使用情景。
+            situation, style = expr["situation"], expr["style"]
+        created = await run_sync_work(
+            self.store.upsert_expression, session_id, situation, style, modified_by=modified_by,
         )
+        return created, (situation, style)
 
     async def _check_expression_before_upsert(
         self,

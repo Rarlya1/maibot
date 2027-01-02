@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 
 from ...common.data_models.message_component_data_model import AtComponent
+from ...common.exceptions import OperationAbortedError
 from ...common.logger import get_logger
 from ...config.config import global_config
 from ...core.tooling import ToolExecutionResult
@@ -198,6 +199,8 @@ class BuiltinToolRuntimeContext:
                 source = "semantic"
             try:
                 emoji = await self._resolve_emoji_attachment(raw_emoji)
+            except OperationAbortedError:
+                raise
             except Exception as exc:
                 logger.warning(
                     f"attach_emoji resolution=failed source={source} error={type(exc).__name__}", exc_info=True

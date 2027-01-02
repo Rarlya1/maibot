@@ -68,7 +68,9 @@ async def reclassify_historical_person_facts(
             continue
         chat = metadata.get("chat_id")
         user = identity[1]
-        if not chat or metadata.get("platform") != chat or get_person_id(chat, user) != row["person_id"]:
+        # 旧版自动写入记录使用 platform 存放完整会话 ID。
+        evidence_session = metadata.get("session_id", metadata.get("platform"))
+        if not chat or evidence_session != chat or get_person_id(chat, user) != row["person_id"]:
             continue
         if not memory_service.plugin.memory_scope.allowed(chat, user):
             continue
