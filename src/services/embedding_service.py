@@ -47,10 +47,10 @@ class EmbeddingService:
         return selected
 
     async def get_embeddings(self, texts: List[str], *, dimensions: Optional[int] = None) -> List[List[float]]:
-        vectors, _ = await self._request_embeddings(texts, dimensions=dimensions)
+        vectors, _ = await self.request_embeddings(texts, dimensions=dimensions)
         return vectors
 
-    async def _request_embeddings(
+    async def request_embeddings(
         self, texts: List[str], *, dimensions: Optional[int] = None,
     ) -> Tuple[List[List[float]], EmbeddingProvider]:
         candidates = self.candidates()
@@ -99,7 +99,7 @@ class EmbeddingService:
 
     async def embed_text(self, embedding_input: str, *, session_id: str = "") -> EmbeddingResult:
         """保留实际返回向量的模型和 Provider 身份，供索引逐项校验。"""
-        vectors, provider = await self._request_embeddings([embedding_input])
+        vectors, provider = await self.request_embeddings([embedding_input])
         name = self.model_name(provider)
         return EmbeddingResult(
             embedding=vectors[0], model_name=name, model_identifier=name, api_provider=provider.provider_config["id"],

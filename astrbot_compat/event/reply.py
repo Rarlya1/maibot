@@ -4,7 +4,6 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.core.message.message_event_result import MessageEventResult
 from astrbot.core.provider.entities import ProviderRequest
-from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional
 import asyncio
@@ -373,7 +372,7 @@ class ReplyEvents:
             and len(text) >= global_config.memory_tuning.write_min_chars
             and self.memory_scope.allowed(event.unified_msg_origin, event.get_sender_id() or "")
         ):
-            await self.memory_flow.enqueue(replace(message, platform=event.unified_msg_origin))
+            await self.memory_flow.enqueue(message)
         self._mark_reply_sent(event)
         if trace_id := event.get_extra("maibot_trace_id"):
             results = event.get_extra("planner_send_results", [])

@@ -21,10 +21,13 @@
 | H11 | 轻量私聊 | `src/maisaka/lightweight.py`、`maisaka_chat_lightweight.prompt`，桌宠日程走 `ScheduleService` | 仅匹配的私聊启用。按 AstrBot 标识匹配用户、平台或星号。正文仍由宿主生成，补充器在正文前运行，见 P22 | 宿主允许工具、主动发送与定时任务时才提供 `schedule`。仅管理当前会话和创建者的单次日程，完成或取消即移除，见 P37 |
 | H12 | 记忆后台巡检 | 周期执行真实嵌入探测；跳过已有待刷新任务的人物，对其余活跃人物强制刷新 | `background_task_service.py` 保留周期检查，仅在启动、降级、指纹待确认或配置与已启用向量库不一致时探测。人物巡检复用有效快照，成功后只移除本次检查的活动标记 | 新证据刷新队列、手动强制刷新与向量补齐独立运行，不因空闲巡检暂停 |
 | H13 | 图片记忆写回 | 持久化写回日志，失败时按消息 ID 重取组件 | 宿主没有原图历史。`image_writeback.sqlite3` 在同一事务保存任务和原图，成功后删除组件，保留任务键去重。 | 自动退避重试，重启恢复。记忆维护页可重试或清除失败任务。仅对成功暂存的原图有效。 |
-| H14 | 引用、转发与画像 | 递归展开引用与转发，画像回查 `PersonInfo` | `pending.sqlite3` 保存精简组件。先按会话、消息 ID 匹配同窗引用，再用平台附带正文；递归最多 5 层。`MaiBot.db` 的 `person_info` 按平台实例和用户 ID 绑定，以 JSON 数组保存键，按群保存名片。 | 不按昵称合并人物，不跨会话回查引用；不凭空恢复宿主未提供的正文和群名片。 |
+| H14 | 引用、转发与画像 | 递归展开引用与转发，画像回查 `PersonInfo` | `pending.sqlite3` 分开保存平台类型、会话 ID 和精简组件。优先查同窗引用；允许回查时用平台、会话和消息 ID 查询原文，未命中才用平台附带正文。引用不重复展开更早引用，转发最多 5 层。`MaiBot.db` 的 `person_info` 按平台实例和用户 ID 绑定，以 JSON 数组保存键，按群保存名片。 | 不按昵称合并人物，不跨会话回查引用；不凭空恢复宿主未提供的正文和群名片。 |
 | H15 | 入站表情 | 表情组件可携带图片及语义描述 | 优先取 `Face` 名称或平台原始段描述，其次显示表情 ID。真实表情图片可使用表情库标签。 | 平台 ID 不参与图片哈希匹配；未判定为表情的普通图片走原识图流程。 |
 | H16 | 接收与聊天流 | `ChatBot`、`SessionMessage`、`ChatManager` 处理消息、注册聊天流 | `message_process` 从宿主事件取得平台时间和实际到达时间，复用 `unified_msg_origin`。`chat_sessions` 保存会话身份、名称与活跃时间，按实例加载和回收；宿主别名优先。 | 不另算路由 ID。`receive_message` 在对应聊天流迁移期间等待。接收前后 Hook 可中止或改写插件消息副本。宿主命令、适配器启停、会话重置仍由 AstrBot 执行；命令前后 Hook 只作用于本实例显式注册的命令。 |
 | H17 | 原文与回执 | `mai_messages` 保存消息序列，适配器上报最终 ID | `memory_store_messages` 默认关闭，独立于长期记忆与自动摘要。开启后按记忆名单保存普通入站组件、正文和有成功平台 ID 的出站文字，按平台、会话、消息 ID 去重。 | 不回填历史，不存媒体二进制；启用记忆过滤时不从旧原文解析引用。首段由宿主发送，`UniversalMessageSender` 处理补发、引用、等待和失败短路。首段和补发通过 `echo_message_process` 关联本次唯一成功回执；不启动独立 WebUI 广播、maim_message 或 API Server。 |
+| H18 | 记忆生命周期 | 独立配置文件、异步启动与启动期 JSONL 写队列 | AstrBot 管理配置。请求等待内核就绪，热更新在入口锁内排空旧请求；初始化期间配置变化就关闭过期实例，禁用时写入不计成功。 | 聊天摘要和图片由各自的 SQLite 队列恢复，不另建通用重放队列。模型变更须在排空前通知向量重建任务。 |
+| H19 | 图片文件归属 | 自建图片目录，登记和清理时可操作磁盘文件 | `image_manager.py` 通过 `ensure_image_saved()` 登记宿主文件，`_get_image_record()` 查询记录，`get_image_description()` 调度识图，`await_description()` 等待结果。 | 不创建独立图片副本，不移植会删除宿主共享文件的 `delete_image()` 或无效描述清理流程。 |
+| H20 | 记忆模型路由 | 任务配置与独立模型客户端 | 文本任务默认使用学习模型或规划模型，单模型选择器按 AstrBot 文本 Provider ID 固定本次调用。嵌入使用宿主同模型、同维度的候选集合。 | 嵌入请求只向宿主传文本，维度参数由宿主模型页控制；内核负责校验结果及隔离缓存。 |
 
 ## 二、插件策略与行为差异
 
@@ -73,7 +76,7 @@
 | P40 | Gemini 回复兼容 | `src/chat/replyer/gemini_output.py`、`main.py::on_llm_response` | 在宿主写入历史前处理 MaiBot 完整回复，与分段开关无关。AstrBot 响应钩子不提供原模型重试入口，无法提取正文时清空可见回复，不另选模型重试。已发送的流式片段无法撤回。 | `features_gemini_reply_compatibility` 默认关闭 |
 | P41 | 学习批次与异常 | `astrbot_compat/event/receive.py` | 表达与黑话只使用接收侧素材缓冲，按会话串行、跨会话共享信号量。与上游相同，拿到名额后先消费快照，失败的批次不自动重放。表达与黑话分别记录异常，不阻塞另一类学习或新到的达标批次。 | `features_expression_max_learners` |
 | P42 | Planner 的重试与静默 | `src/maisaka/reasoning_engine.py` | 空输出最多请求 3 次，间隔指数退避。快速反应取消整个请求任务，中断重试不占用内部轮次。插件在每次请求前重判静默，同一事件可复用参考内容。 | 快速反应仅适用于群聊 |
-| P43 | 共享组与嵌入 | `src/services/sharing_group_service.py`、`embedding_service.py` | 记忆相通组存入 `MaiBot.db`，旧配置按内容同步。只共享直接命中的组，保留黑话独立范围。嵌入按显式宿主 Provider 顺序同模型重试；维度请求由宿主模型页控制。 | `memory_shared_enabled`、`memory_shared_groups`、`memory_embedding_provider_ids` |
+| P43 | 共享组与嵌入 | `src/services/sharing_group_service.py`、`embedding_service.py` | 记忆相通组存入 `MaiBot.db`，旧配置按内容同步。只共享直接命中的组，保留黑话独立范围。嵌入按显式宿主 Provider 顺序请求；整组均为瞬态网络故障才退避重试。索引沿用候选组主配置指纹，实际响应端点与缓存按 Provider 区分。维度请求由宿主模型页控制。 | `memory_shared_enabled`、`memory_shared_groups`、`memory_embedding_provider_ids` |
 
 ## 三、明确不移植
 

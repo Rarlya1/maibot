@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from ..A_memorix.core.utils.memory_scope import PARAGRAPH_SCOPE_CTE
+from ..A_memorix.core.storage.metadata_store import PARAGRAPH_SCOPE_CTE
 from ..A_memorix.host_service import AMemorixHostService
 from ..common.async_work import run_sync_work
 from ..common.logger import get_logger
@@ -124,10 +124,12 @@ class MemoryService(AMemorixHostService):
         stored_ids = [str(item) for item in (payload.get("stored_ids") or []) if str(item).strip()]
         skipped_ids = [str(item) for item in (payload.get("skipped_ids") or []) if str(item).strip()]
         detail = str(payload.get("detail") or payload.get("reason") or "")
-        if stored_ids or skipped_ids:
-            success = True
+        if payload.get("disabled"):
+            success = False
         elif "success" in payload:
-            success = bool(payload.get("success"))
+            success = bool(payload["success"])
+        elif stored_ids or skipped_ids:
+            success = True
         else:
             success = not bool(detail)
         return MemoryWriteResult(

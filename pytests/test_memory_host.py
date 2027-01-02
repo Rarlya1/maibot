@@ -16,10 +16,18 @@ import json
 import sqlite3
 import time
 
+from maibot.astrbot_compat.adapters import memory_model
 from maibot.astrbot_compat.core.planner_tools import PlannerTurn, build_specs
 from maibot.main import MaiBot
-from maibot.src.chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
 from maibot.src.A_memorix.core.image.component_paths import build_chat_external_ref
+from maibot.src.A_memorix.core.runtime.sdk_memory_kernel import SDKMemoryKernel
+from maibot.src.A_memorix.core.utils.model_routing import (
+    ResolvedLLMModel,
+    generate_with_resolved_model,
+    resolve_text_generation_model_selector,
+)
+from maibot.src.A_memorix.runtime_registry import get_runtime_kernel
+from maibot.src.chat.message_receive.message import MessageInfo, SessionMessage, UserInfo
 from maibot.src.maisaka.memory.image_injector import image_memory_injector
 from maibot.src.services.person_fact_reverification import reclassify_historical_person_facts
 from maibot.src.services.person_fact_verifier import verify_direct_person_fact
@@ -66,7 +74,7 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
     async def enqueue(self, chat: str, count: int, start: int = 0) -> None:
         for index in range(start, start + count):
             await self.flow.enqueue(SessionMessage(
-                message_id=str(index), platform=chat, message_info=MessageInfo(user_info=UserInfo("11", "甲")),
+                message_id=str(index), platform="Mock", session_id=chat, message_info=MessageInfo(user_info=UserInfo("11", "甲")),
                 processed_plain_text="我计划去杭州看花", received_at=time.time(),
             ))
 
@@ -131,6 +139,62 @@ class MemoryHostTest(IsolatedAsyncioTestCase):
         self.enterContext(patch.object(kernel, "_start_background_tasks", new=AsyncMock()))
         await kernel.refresh_person_profile("A")
         self.assertEqual(retrieve.await_count, 4)
+
+    async def test_single_model_selector_is_bound_to_selected_provider(self) -> None:
+        alternate = MagicMock()
+        alternate.meta.return_value.id = "alternate"
+        alternate.text_chat = AsyncMock(return_value=SimpleNamespace(completion_text="指定模型"))
+        self.context.get_all_providers.return_value = [self.model, alternate]
+        tasks = memory_model.get_available_models()
+        tasks["memory"].temperature = 0.4
+        tasks["memory"].max_tokens = 80
+        model = ResolvedLLMModel(*resolve_text_generation_model_selector(tasks, "alternate"))
+        self.assertTrue(model.is_single_model)
+        with patch.object(self.plugin, "_provider", side_effect={"alternate": alternate}.get):
+            result = await generate_with_resolved_model(model, "test", "问题", temperature=0.0)
+            self.assertEqual(result.completion.response, "指定模型")
+            alternate.text_chat.assert_awaited_once_with(prompt="问题", temperature=0.0, max_tokens=80)
+            alternate.text_chat.side_effect = RuntimeError("模型离线")
+            failed = await generate_with_resolved_model(model, "test", "问题")
+            self.assertFalse(failed.success)
+            self.assertIn("模型离线", failed.error)
+            self.model.text_chat.assert_not_awaited()
+
+    async def test_reload_during_initialization_only_publishes_latest_kernel(self) -> None:
+        await self.service.shutdown(permanent=False)
+        initialize = SDKMemoryKernel.initialize
+        initialized = []
+
+        async def update_during_initialization(kernel: SDKMemoryKernel) -> None:
+            await initialize(kernel)
+            initialized.append(kernel)
+            self.assertIsNone(get_runtime_kernel())
+            if len(initialized) == 1:
+                self.config["webui_config"]["memory_top_k_final"] = 12
+                self.plugin.reload_settings()
+
+        with patch.object(SDKMemoryKernel, "initialize", update_during_initialization):
+            async with self.service.use_kernel() as current:
+                self.assertIs(current, get_runtime_kernel())
+                self.assertEqual(current.config["retrieval"]["top_k_final"], 12)
+                self.assertFalse(initialized[0].is_runtime_ready())
+                shutdown = asyncio.create_task(self.service.shutdown(permanent=False))
+                await asyncio.sleep(0)
+                self.assertFalse(shutdown.done())
+            await asyncio.wait_for(shutdown, 10)
+        self.assertIsNone(get_runtime_kernel())
+
+    async def test_disabled_write_is_not_a_completed_window(self) -> None:
+        self.config["webui_config"]["memory_enabled"] = False
+        self.plugin.reload_settings()
+        summary = await self.service.ingest_summary(external_id="summary", chat_id=GROUP, text="摘要")
+        text = await self.service.ingest_text(external_id="text", source_type="text", text="正文")
+        for result in (summary, text):
+            self.assertFalse(result.success)
+            self.assertEqual(result.detail, "a_memorix_disabled")
+            self.assertEqual(result.skipped_ids, [])
+        self.assertTrue(self.service._coerce_write_result({"skipped_ids": ["duplicate"]}).success)
+        self.assertFalse(self.service._coerce_write_result({"success": False, "skipped_ids": ["failed"]}).success)
 
     async def test_reload_during_summary(self) -> None:
         kernel = await self.service.get_kernel()

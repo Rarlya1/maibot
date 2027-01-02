@@ -143,15 +143,33 @@ async def generate_with_resolved_model(
 ) -> LLMServiceResult:
     """按 A_Memorix 解析出的模型执行文本生成。"""
 
-    return await llm_api.generate(
-        llm_api.LLMServiceRequest(
-            task_name=model.task_name,
-            request_type=request_type,
-            prompt=prompt,
-            temperature=temperature,
-            max_tokens=max_tokens,
+    if not model.is_single_model:
+        return await llm_api.generate(
+            llm_api.LLMServiceRequest(
+                task_name=model.task_name,
+                request_type=request_type,
+                prompt=prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
         )
-    )
+
+    # AstrBot 用 Provider ID 固定本次请求，不修改共享任务或热重载后的默认模型。
+    try:
+        return await llm_api.generate(
+            llm_api.LLMServiceRequest(
+                task_name=model.task_name,
+                request_type=request_type,
+                prompt=prompt,
+                temperature=model.task_config.temperature if temperature is None else temperature,
+                max_tokens=model.task_config.max_tokens if max_tokens is None else max_tokens,
+                provider_id=model.selected_model_name,
+            )
+        )
+    except Exception as exc:
+        error_message = f"生成内容时出错: {exc}"
+        logger.error(f"[A_Memorix.ModelRouting] {error_message}")
+        return llm_api.LLMServiceResult(False, llm_api.LLMResponseResult(""), error_message)
 
 
 def resolve_fast_text_generation_model(llm_api: Any) -> ResolvedLLMModel:

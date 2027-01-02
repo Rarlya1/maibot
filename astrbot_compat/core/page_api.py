@@ -23,7 +23,7 @@ import asyncio
 import base64
 import io
 
-from ...src.A_memorix.core.utils.memory_scope import PARAGRAPH_SCOPE_CTE
+from ...src.A_memorix.core.storage.metadata_store import PARAGRAPH_SCOPE_CTE
 from ...src.common.async_work import run_sync_work
 from ...src.config.config import global_config
 from ...src.emoji_system import run_emoji_cache_cleanup

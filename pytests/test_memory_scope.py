@@ -11,6 +11,7 @@ import re
 from maibot.astrbot_compat.core import page_api
 from maibot.astrbot_compat.core.planner_tools import PlannerTurn, build_specs
 from maibot.main import MaiBot
+from maibot.src.A_memorix.core.runtime.services.search_hit_processing_service import MemorySearchHitProcessingService
 from maibot.src.A_memorix.core.utils.summary_identity import observe_identity
 from maibot.src.config.config import global_config
 from maibot.src.core.tooling import ToolExecutionResult, ToolInvocation, ToolSpec
@@ -51,6 +52,27 @@ class MemoryScopeTest(IsolatedAsyncioTestCase):
             self.assertTrue(result.success, result.detail)
         self.key = self.store.get_external_memory_ref(GROUP)["paragraph_hash"]
         self.assertEqual(self.key, self.store.get_external_memory_ref(PRIVATE)["paragraph_hash"])
+
+    async def test_filter_exact_targets_and_registered_session(self) -> None:
+        scope = self.plugin.memory_scope
+        scope.config.update(memory_filter_enabled=True, memory_filter_mode="whitelist", memory_filter_chats="group:12")
+        self.assertTrue(scope.allowed("Mock:GroupMessage:12"))
+        self.assertFalse(scope.allowed("Mock:GroupMessage:123"))
+        self.assertFalse(scope.allowed("Mock:FriendMessage:12"))
+        scope.config["memory_filter_chats"] = f"{PRIVATE}\nuser:42\nprivate:43"
+        self.assertTrue(scope.allowed(PRIVATE))
+        self.assertTrue(scope.allowed(GROUP, "42"))
+        self.assertTrue(scope.allowed(GROUP, "43"))
+        scope.config["memory_filter_chats"] = ""
+        self.assertFalse(scope.allowed(GROUP))
+        scope.config["memory_filter_mode"] = "blacklist"
+        self.assertTrue(scope.allowed(GROUP))
+        resolve = MemorySearchHitProcessingService._retrieval_filter_context
+        with patch.object(self.plugin.chat_manager, "get_existing_session_by_session_id") as lookup:
+            lookup.return_value = SimpleNamespace(group_id="real", user_id=None)
+            self.assertEqual(resolve(kind="chat_summary", stream_id=GROUP)["group_id"], "real")
+            lookup.return_value = None
+            self.assertEqual(resolve(kind="chat_summary", stream_id=PRIVATE)["user_id"], "B")
 
     async def test_memory_admin_requires_confirmation(self) -> None:
         for action in (

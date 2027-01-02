@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import json
 import time
 
+from ......astrbot_compat.adapters import memory
 from .....common.logger import get_logger
 
 from ...retrieval import RetrievalResult, RetrievalScope
@@ -725,7 +726,13 @@ class MemorySearchHitProcessingService(KernelServiceBase):
         stream_token = str(stream_id or "").strip()
         group_id = ""
         user_id = ""
-        if ":GroupMessage:" in stream_token:
+        session = None
+        if stream_token and memory.plugin is not None:
+            session = memory.plugin.chat_manager.get_existing_session_by_session_id(stream_token)
+        if session is not None:
+            group_id = session.group_id or ""
+            user_id = session.user_id or ""
+        elif ":GroupMessage:" in stream_token:
             group_id = stream_token.split(":GroupMessage:", 1)[1]
         elif ":FriendMessage:" in stream_token:
             user_id = stream_token.split(":FriendMessage:", 1)[1]

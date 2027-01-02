@@ -106,6 +106,12 @@ AstrBot 适配层集中处理事件、消息组件、模型类型及 conversatio
 | `POST memory/profiles/<person_id>/aliases/delete` | `delete_profile_aliases()` | 清除人工别名，也支持 `DELETE memory/profiles/<person_id>/aliases` |
 | `POST memory/profiles/override` | `set_profile_override()` | 覆写选中会话的画像，传入空正文撤销 |
 
+### `core/memory_scope.py`、`core/memory_tools.py` — 记忆接入
+
+`PluginHost` 用宿主设置构造 `MemoryScope`，按完整会话 ID、群目标或发送者精确匹配名单，调用 `sharing_group_service` 解析共享范围。`private:` 沿用发送者规则，不限于私聊。`MemoryTools` 负责向 AstrBot 注册和撤销 `search_memory`、`ingest_text`、`get_person_profile`、`memory_stats`，不向模型开放管理操作。
+
+多会话同文段落的归属查询由 `src/A_memorix/core/storage/metadata_store.py` 提供 `PARAGRAPH_SCOPE_CTE`，管理页、迁移脚本和服务端使用相同口径。`core/utils/metadata.py` 按 `dedup_chat_bindings` 投影当前会话的元数据，检索和删除都不能把其他会话的证据当成本会话来源。
+
 ### `core/astrbot_tools.py` — AstrBot 已注册工具的接入层
 
 把宿主已注册的工具（含 MCP）转成 planner 循环可用的声明与执行入口。

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+from sqlmodel import select
 from typing import Any, Dict, List, Sequence, Tuple
 import json
 import re
 
+from .....astrbot_compat.adapters import memory
 from ....chat.message_receive.message import SessionMessage
 from ....common.data_models.message_component_data_model import (
     AtComponent,
@@ -16,6 +18,8 @@ from ....common.data_models.message_component_data_model import (
     ReplyComponent,
     TextComponent,
 )
+from ....common.database.database import get_db_session
+from ....common.database.database_model import Messages, PersonInfo
 from ....person_info.person_info import get_person_id
 
 IDENTITY_REFERENCE = re.compile(r"\[U\d+\]")
@@ -30,6 +34,7 @@ def observe_identity(
     aliases: List[str],
     group_id: str = "",
     refresh_profile: bool = False,
+    message_platform: str = "",
 ) -> Dict[str, Any]:
     """身份按平台用户归一，完整会话仅用于记录人物的活跃范围。"""
     if not platform.strip() or not user_id.strip():
@@ -37,6 +42,31 @@ def observe_identity(
     stream_id = platform
     platform = stream_id.partition(":")[0].strip()
     person_id = get_person_id(platform, user_id)
+    preferred_name = ""
+    host = memory.plugin
+    if host is not None and host.memory_scope.allowed(stream_id, user_id):
+        existing = store.get_person_identity(person_id)
+        if existing is None or refresh_profile:
+            with get_db_session(auto_commit=False) as session:
+                person = session.exec(select(PersonInfo).where(PersonInfo.person_id == person_id)).first()
+                if person is not None:
+                    preferred_name = person.person_name or ""
+                    aliases = [*aliases, preferred_name, person.user_nickname]
+                    cards = json.loads(person.group_cardname or "[]")
+                    aliases.extend(card["group_cardname"] for card in cards if card["group_id"] == group_id)
+                if (
+                    existing is None and host.memory_config["memory_store_messages"]
+                    and not host.memory_config["memory_filter_enabled"]
+                ):
+                    # 人物按平台实例归一，历史消息还要限定适配器类型和完整会话。
+                    historical = session.exec(
+                        select(Messages.user_nickname, Messages.user_cardname).where(
+                            Messages.platform == (message_platform or platform),
+                            Messages.session_id == stream_id,
+                            Messages.user_id == user_id,
+                        ).distinct()
+                    ).all()
+                    aliases = [*aliases, *(name for pair in historical for name in pair if name)]
     if refresh_profile:
         override = store.get_person_profile_alias_override(person_id)
         if override:
@@ -48,7 +78,7 @@ def observe_identity(
         user_id=user_id,
         aliases=aliases,
         group_id=group_id,
-        preferred_name=next((name for name in aliases if name), ""),
+        preferred_name=preferred_name,
     )
 
 
@@ -77,7 +107,8 @@ class SummaryIdentityContext:
         group = message.message_info.group_info
         identity = observe_identity(
             self.store,
-            platform=message.platform,
+            platform=message.session_id,
+            message_platform=message.platform,
             user_id=user_id,
             aliases=[nickname, cardname],
             group_id=group.group_id if group else "",
@@ -104,13 +135,28 @@ class SummaryIdentityContext:
             return "引用 [已达嵌套上限]"
         key = (message.platform, message.session_id, component.target_message_id)
         original = self._message_index.get(key)
+        host = memory.plugin
+        if (
+            original is None and component.target_message_id and host is not None
+            and host.memory_config["memory_store_messages"] and not host.memory_config["memory_filter_enabled"]
+        ):
+            with get_db_session(auto_commit=False) as session:
+                matches = session.exec(select(Messages).filter_by(
+                    platform=message.platform, session_id=message.session_id, message_id=component.target_message_id,
+                ).limit(2)).all()
+                if len(matches) > 1:
+                    raise ValueError("引用消息 ID 在当前聊天流中不唯一")
+                if matches:
+                    original = SessionMessage.from_db_instance(matches[0])
+                    self._message_index[key] = original
         if original is not None:
             sender = original.message_info.user_info
             author = self._identity(original, sender.user_id, sender.user_nickname, sender.user_cardname or "")
             components = original.raw_message.components
-            content = self._components(original, components, depth + 1) if components else self._data_text(
-                original.processed_plain_text
-            )
+            if components:
+                content = self._components(original, components, depth + 1, include_reply=False)
+            else:
+                content = self._data_text(original.processed_plain_text)
             date_note = " [原消息日期未知]"
             if original.received_at and message.received_at:
                 original_date = datetime.fromtimestamp(original.received_at).date()
@@ -137,13 +183,16 @@ class SummaryIdentityContext:
         message: SessionMessage,
         components: Sequence[Any],
         depth: int = 0,
+        *,
+        include_reply: bool = True,
     ) -> str:
         if depth > MAX_NESTING_DEPTH:
             return "[已达嵌套上限]"
         parts: List[str] = []
         for component in components:
             if isinstance(component, ReplyComponent):
-                parts.append(self._reply(message, component, depth))
+                if include_reply:
+                    parts.append(self._reply(message, component, depth))
             elif isinstance(component, TextComponent):
                 parts.append(self._data_text(component.text))
             elif isinstance(component, AtComponent):
@@ -162,7 +211,7 @@ class SummaryIdentityContext:
                         if node.user_id
                         else "作者未核验"
                     )
-                    content = self._components(message, node.content, depth + 1)
+                    content = self._components(message, node.content, depth + 1, include_reply=include_reply)
                     nodes.append(f"{author}：{json.dumps(content, ensure_ascii=False)}")
                 parts.append("转发资料，非当前作者自述：" + " | ".join(nodes))
             elif isinstance(component, ByteComponent):

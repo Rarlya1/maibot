@@ -12,8 +12,8 @@ import functools
 import numpy as np
 
 from . import Handover, PageApi, PluginSettings
-from ...src.A_memorix.core.runtime.memory_tools import MemoryTools
-from ...src.A_memorix.core.utils.memory_scope import MemoryScope
+from .memory_scope import MemoryScope
+from .memory_tools import MemoryTools
 from ...src.chat.image_system import ImageManager
 from ...src.chat.message_receive import ChatManager
 from ...src.chat.message_receive.bot import register_chat_hook_specs

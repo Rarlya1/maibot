@@ -3,21 +3,21 @@
 
 统一记忆插件内部的维度控制语义：
 - 对外公开 `embedding.dimension` 与 `embedding.dimension_request_mode`
-- 维度请求是否随默认 encode 发送由 `embedding.dimension_request_mode` 控制
-- provider-specific 字段在适配层内部完成映射
+- 维度模式控制本地校验和缓存；实际请求参数由 AstrBot Provider 配置决定
 """
 
 from __future__ import annotations
 
+from aiohttp import ClientConnectionError
+from httpx import TransportError
+from openai import APIConnectionError
 from threading import Lock
-
+from typing import Any, Dict, List, Optional, Tuple, Union
 import asyncio
 import hashlib
 import json
-import time
-from typing import Any, Dict, List, Optional, Tuple, Union
-
 import numpy as np
+import time
 
 from .....astrbot_compat.adapters.memory import get_plugin
 from ....common.logger import get_logger
@@ -78,6 +78,8 @@ class EmbeddingAPIAdapter:
 
     def _resolve_candidate_model_names(self) -> List[str]:
         name = get_plugin()._embedding_model_name()
+        if self.model_name != "auto" and self.model_name != name:
+            raise ValueError(f"指定嵌入模型 {self.model_name} 与宿主候选模型 {name} 不符")
         return [name] if name else []
 
     @staticmethod
@@ -88,24 +90,22 @@ class EmbeddingAPIAdapter:
 
     def _resolve_model_provider_name(self, model_name: str) -> str:
         provider = get_plugin()._embedding_provider()
-        if provider is None:
+        if provider is None or get_plugin().embedding_service.model_name(provider) != model_name:
             return ""
         return str(provider.provider_config["id"])
 
     def get_embedding_fingerprint(
-        self, *, dimension: Optional[int] = None, model_name: Optional[str] = None,
+        self, *, dimension: Optional[int] = None, model_name: Optional[str] = None, provider_name: str = "",
     ) -> Dict[str, Any]:
         """返回当前适配器所用向量空间的精简指纹。"""
         effective_dimension = max(1, int(dimension or self._last_success_dimension or self.get_embedding_dimension()))
         model_token = str(model_name if model_name is not None else self._last_success_model_name).strip()
-        provider_token = (
+        provider_token = provider_name or (
             self._resolve_model_provider_name(model_token) if model_name is not None
             else str(self._last_success_provider_name).strip()
         )
         source = "observed" if model_name is None and model_token else "configured"
-        candidate_names = [
-            str(item or "").strip() for item in self._resolve_candidate_model_names() if str(item or "").strip()
-        ]
+        candidate_names = self._resolve_candidate_model_names()
         if not model_token:
             model_token = str(self.model_name or "auto").strip() or "auto"
             if model_token == "auto" and candidate_names:
@@ -121,18 +121,30 @@ class EmbeddingAPIAdapter:
             "dimension": effective_dimension,
             "dimension_request_mode": self.dimension_request_mode,
         }
-        if model_token != "auto":
-            provider = get_plugin()._embedding_provider()
-            if provider is not None:
-                config = provider.provider_config
-                compare_payload["model_identifier"] = model_token
-                compare_payload["base_url"] = str(config.get("api_base") or config.get("base_url") or "").rstrip("/")
         if model_token == "auto":
             compare_payload["candidate_models"] = candidate_names
+        else:
+            providers = get_plugin().embedding_service.candidates()
+            config = next((p.provider_config for p in providers if p.provider_config["id"] == provider_token), None)
+            if config is None:
+                raise ValueError(f"嵌入模型 {model_token} 的 Provider {provider_token} 不在当前候选中")
+            compare_payload["model_identifier"] = model_token
+            compare_payload["base_url"] = str(config.get("api_base") or config.get("base_url") or "").rstrip("/")
+            extra_params = dict(config.get("extra_params") or {})
+            extra_params.pop("dimensions", None)
+            extra_params.pop("output_dimensionality", None)
+            if extra_params:
+                compare_payload["extra_params"] = extra_params
 
+        provider_hash = self._fingerprint_hash(compare_payload)
+        space_hash = provider_hash
+        # 同一候选组共用索引，但观测信息和文本缓存必须能区分实际响应端点。
+        if source == "observed" and provider_token != self._resolve_model_provider_name(model_token):
+            space_hash = self.get_embedding_fingerprint(dimension=effective_dimension, model_name=model_token)["hash"]
         return {
             "version": 2,
-            "hash": self._fingerprint_hash(compare_payload),
+            "hash": space_hash,
+            "provider_hash": provider_hash,
             "model": model_token,
             "provider": provider_token,
             "dimension": effective_dimension,
@@ -198,32 +210,58 @@ class EmbeddingAPIAdapter:
         *,
         include_dimension: bool = True,
         use_cache: bool = False,
-    ) -> Optional[List[float]]:
+    ) -> List[float]:
         candidate_names = self._resolve_candidate_model_names()
         if not candidate_names:
             raise RuntimeError("embedding 任务未配置模型")
 
-        provider = get_plugin()._embedding_provider()
+        service = get_plugin().embedding_service
         candidate_name = candidate_names[0]
+        provider_name = self._resolve_model_provider_name(candidate_name)
         # 每个响应使用自己的模型身份，不能读取其他并发请求更新的 last_success。
-        cache_key = self._embedding_cache_key(
-            text, dimensions, model_name=candidate_name, include_dimension=include_dimension,
-        )
         cache_enabled = self.enable_cache and use_cache
         vector = None
         if cache_enabled:
+            cache_key = self._embedding_cache_key(
+                text, dimensions, model_name=candidate_name, provider_name=provider_name, include_dimension=include_dimension,
+            )
             with self._TEXT_CACHE_LOCK:
                 cached = self._GLOBAL_TEXT_EMBEDDING_CACHE.pop(cache_key, None)
                 if cached is not None:
                     self._GLOBAL_TEXT_EMBEDDING_CACHE[cache_key] = cached
                     vector = cached.copy()
         if vector is None:
-            vectors = await get_plugin().embedding_service.get_embeddings(
-                [text], dimensions=dimensions if include_dimension else None,
-            )
-            embedding = vectors[0]
-            vector = self._validate_embedding_vector(embedding, source=f"embedding 模型 {candidate_name}")
+            retriable = (ConnectionError, TimeoutError, APIConnectionError, ClientConnectionError, TransportError)
+            for attempt in range(1, self.max_attempts + 1):
+                try:
+                    vectors, provider = await service.request_embeddings(
+                        [text], dimensions=dimensions if include_dimension else None,
+                    )
+                    break
+                except (*retriable, ExceptionGroup) as exc:
+                    if isinstance(exc, ExceptionGroup) and exc.split(retriable)[1] is not None:
+                        raise
+                    if attempt == self.max_attempts:
+                        raise
+                    wait_seconds = min(
+                        self.max_wait_seconds, self.min_wait_seconds * self.backoff_multiplier ** (attempt - 1),
+                    )
+                    logger.warning(
+                        f"Embedding 请求失败，重试 {attempt}/{self.max_attempts - 1}，{wait_seconds:.1f}s 后重试: {exc}"
+                    )
+                    await asyncio.sleep(wait_seconds)
+                    if (
+                        service is not get_plugin().embedding_service
+                        or candidate_names != self._resolve_candidate_model_names()
+                    ):
+                        raise RuntimeError("嵌入重试期间宿主模型配置已变更") from exc
+            provider_name = str(provider.provider_config["id"])
+            vector = self._validate_embedding_vector(vectors[0], source=f"embedding 模型 {candidate_name}")
             if cache_enabled:
+                cache_key = self._embedding_cache_key(
+                    text, dimensions, model_name=candidate_name, provider_name=provider_name,
+                    include_dimension=include_dimension,
+                )
                 with self._TEXT_CACHE_LOCK:
                     self._GLOBAL_TEXT_EMBEDDING_CACHE.pop(cache_key, None)
                     self._GLOBAL_TEXT_EMBEDDING_CACHE[cache_key] = vector.copy()
@@ -231,7 +269,7 @@ class EmbeddingAPIAdapter:
                         del self._GLOBAL_TEXT_EMBEDDING_CACHE[next(iter(self._GLOBAL_TEXT_EMBEDDING_CACHE))]
         self._last_success_model_name = candidate_name
         self._last_success_primary_model_name = candidate_name
-        self._last_success_provider_name = str(provider.provider_config["id"])
+        self._last_success_provider_name = provider_name
         self._last_success_dimension = int(vector.size)
         return vector.tolist()
 
@@ -251,12 +289,14 @@ class EmbeddingAPIAdapter:
         )["hash"]
 
     def _embedding_cache_key(
-        self, text: str, dimensions: Optional[int], *, model_name: str, include_dimension: bool = True,
+        self, text: str, dimensions: Optional[int], *, model_name: str, provider_name: str, include_dimension: bool = True,
     ) -> Tuple[str, int, str]:
         """按实际模型、请求维度语义和正文隔离缓存，不把备用结果归到候选列表。"""
         requested_dimension = self._resolve_canonical_dimension(dimensions)
         identity = self._fingerprint_hash({
-            "model": self.get_embedding_fingerprint(dimension=requested_dimension, model_name=model_name)["hash"],
+            "model": self.get_embedding_fingerprint(
+                dimension=requested_dimension, model_name=model_name, provider_name=provider_name,
+            )["hash"],
             "include_dimension": self._should_include_dimension(dimensions, include_dimension),
         })
         return (identity, int(requested_dimension), str(text or ""))
@@ -273,63 +313,29 @@ class EmbeddingAPIAdapter:
         if self._dimension_detected and self._dimension is not None:
             return self._dimension
 
-        cache_key = self._dimension_cache_key()
-        cached_detection = self._GLOBAL_DIMENSION_CACHE.get(cache_key)
+        cached_detection = self._GLOBAL_DIMENSION_CACHE.get(configuration_key)
         if cached_detection is not None:
             self._dimension, self._last_success_model_name, self._last_success_provider_name = cached_detection
-            self._last_success_dimension = self._dimension if self._last_success_model_name else None
+            self._last_success_dimension = self._dimension
             self._last_success_primary_model_name = self._resolve_candidate_model_names()[0]
             self._dimension_detected = True
             logger.debug(f"嵌入维度命中进程缓存: {self._dimension}")
             return self._dimension
 
         logger.info("检测嵌入维度...")
-        if self.dimension_request_mode == "always":
-            try:
-                target_dim = self.default_dimension
-                logger.debug(f"尝试请求指定维度: {target_dim}")
-                test_embedding = await self._get_embedding_direct("test", dimensions=target_dim)
-                if test_embedding and isinstance(test_embedding, list):
-                    detected_dim = len(test_embedding)
-                    if detected_dim == target_dim:
-                        logger.info(f"嵌入维度: {detected_dim}")
-                    else:
-                        logger.warning(
-                            f"requested_dimension={target_dim} 但模型返回 detected_dimension={detected_dim}，将使用真实输出维度"
-                        )
-                    self._dimension = detected_dim
-                    self._dimension_detected = True
-                    # 模型身份和维度来自同一次探测，不能被后续普通编码拆开覆盖。
-                    self._GLOBAL_DIMENSION_CACHE[cache_key] = (
-                        int(detected_dim),
-                        self._last_success_model_name,
-                        self._last_success_provider_name,
-                    )
-                    return detected_dim
-            except Exception as exc:
-                logger.debug(f"带维度参数探测失败: {exc}，尝试不带维度参数探测")
-
-        try:
-            test_embedding = await self._get_embedding_direct("test", include_dimension=False)
-            if test_embedding and isinstance(test_embedding, list):
-                detected_dim = len(test_embedding)
-                self._dimension = detected_dim
-                self._dimension_detected = True
-                self._GLOBAL_DIMENSION_CACHE[cache_key] = (
-                    int(detected_dim),
-                    self._last_success_model_name,
-                    self._last_success_provider_name,
-                )
-                logger.info(f"嵌入维度: {detected_dim} (自然输出)")
-                return detected_dim
-            logger.warning(f"嵌入维度检测失败，使用 configured_dimension: {self.default_dimension}")
-        except Exception as exc:
-            logger.error(f"嵌入维度检测异常: {exc}，使用 configured_dimension: {self.default_dimension}")
-
-        self._dimension = self.default_dimension
+        explicit = self.dimension_request_mode == "always"
+        test_embedding = await self._get_embedding_direct(
+            "test", dimensions=self.default_dimension if explicit else None, include_dimension=explicit,
+        )
+        self._dimension = len(test_embedding)
         self._dimension_detected = True
-        self._GLOBAL_DIMENSION_CACHE[cache_key] = (int(self.default_dimension), "", "")
-        return self.default_dimension
+        # 模型身份和维度来自同一次探测，备用响应不能写入主模型的探测缓存。
+        if self._last_success_provider_name == self._resolve_model_provider_name(self._last_success_model_name):
+            self._GLOBAL_DIMENSION_CACHE[configuration_key] = (
+                self._dimension, self._last_success_model_name, self._last_success_provider_name,
+            )
+        logger.info(f"嵌入维度: {self._dimension}")
+        return self._dimension
 
     async def encode(
         self,

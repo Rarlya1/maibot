@@ -23,6 +23,7 @@ class LLMServiceRequest:
     prompt: str
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
+    provider_id: str = ""
 
 
 @dataclass
@@ -38,12 +39,16 @@ class LLMServiceResult:
 
 
 def get_available_models() -> Dict[str, TaskConfig]:
-    provider = get_plugin()._provider(
-        global_config.provider.learn_provider_id or global_config.provider.planner_provider_id
-    )
+    plugin = get_plugin()
+    provider = plugin._provider(global_config.provider.learn_provider_id or global_config.provider.planner_provider_id)
     if provider is None:
         return {}
-    task = TaskConfig(model_list=[provider.meta().id])
+    provider_ids = [provider.meta().id]
+    for candidate in plugin.context.get_all_providers():
+        provider_id = candidate.meta().id
+        if provider_id not in provider_ids:
+            provider_ids.append(provider_id)
+    task = TaskConfig(model_list=provider_ids)
     return {"memory": task, "utils": task}
 
 
@@ -52,9 +57,9 @@ class LLMServiceClient:
         self.task_name = task_name
         self.request_type = request_type
 
-    async def generate_response(self, prompt: str, **options) -> LLMResponseResult:
+    async def generate_response(self, prompt: str, *, provider_id: str = "", **options) -> LLMResponseResult:
         provider = get_plugin()._provider(
-            global_config.provider.learn_provider_id or global_config.provider.planner_provider_id
+            provider_id or global_config.provider.learn_provider_id or global_config.provider.planner_provider_id
         )
         if provider is None:
             raise RuntimeError(f"{self.request_type} 没有可用的文本模型")
@@ -66,7 +71,7 @@ async def generate(request: LLMServiceRequest) -> LLMServiceResult:
     client = LLMServiceClient(request.task_name, request.request_type)
     options = {"temperature": request.temperature, "max_tokens": request.max_tokens}
     completion = await client.generate_response(
-        request.prompt, **{k: v for k, v in options.items() if v is not None}
+        request.prompt, provider_id=request.provider_id, **{k: v for k, v in options.items() if v is not None}
     )
     if not completion.response:
         return LLMServiceResult(False, completion, f"{request.request_type} 返回空文本")

@@ -12,9 +12,8 @@ import time
 
 from maibot.src.A_memorix.core.image.asset_store import ImageAssetStore
 from maibot.src.A_memorix.core.runtime.runtime_writer_lock import RuntimeWriterLock
-from maibot.src.A_memorix.core.storage.metadata_store import MetadataStore
+from maibot.src.A_memorix.core.storage.metadata_store import PARAGRAPH_SCOPE_CTE, MetadataStore
 from maibot.src.A_memorix.core.utils.hash import compute_entity_hash, compute_paragraph_hash
-from maibot.src.A_memorix.core.utils.memory_scope import PARAGRAPH_SCOPE_CTE
 from maibot.src.A_memorix.core.utils.runtime_payloads import build_source, resolve_knowledge_type
 from maibot.src.A_memorix.core.utils.summary_identity import observe_identity
 

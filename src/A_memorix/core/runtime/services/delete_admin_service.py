@@ -8,8 +8,8 @@ import uuid
 
 from .....common.logger import get_logger
 
+from ...storage.metadata_store import PARAGRAPH_SCOPE_CTE
 from ...utils.hash import compute_hash
-from ...utils.memory_scope import PARAGRAPH_SCOPE_CTE
 from ...utils.metadata import coerce_metadata_dict, paragraph_chat_ids, paragraph_chat_metadata
 from ...utils.runtime_payloads import build_source, merge_tokens, optional_float, tokens
 from .base import KernelServiceBase

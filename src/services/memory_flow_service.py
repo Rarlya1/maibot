@@ -398,7 +398,7 @@ class ChatSummaryWritebackService:
             return
         if not global_config.memory_tuning.write_on_message or not message.sender_id:
             return
-        if not self.service.plugin.memory_scope.allowed(message.platform, message.sender_id):
+        if not self.service.plugin.memory_scope.allowed(message.session_id, message.sender_id):
             return
         if self._worker_task is None or self._worker_task.done():
             await self.start()
@@ -432,7 +432,9 @@ class ChatSummaryWritebackService:
                 rows = conn.execute("""SELECT session FROM pending GROUP BY session
                     HAVING COUNT(*) >= ? ORDER BY MIN(seq)""", (threshold,))
                 return [row[0] for row in rows]
+            session_id = message.session_id
             payload = {
+                "platform": message.platform,
                 "message_id": message.message_id, "sender": asdict(message.message_info.user_info),
                 "processed_plain_text": message.processed_plain_text, "received_at": message.received_at,
                 "is_bot": message.is_bot, "reply_to": message.reply_to, "image_paths": message.image_paths,
@@ -443,10 +445,10 @@ class ChatSummaryWritebackService:
             }
             conn.execute("INSERT INTO pending(session, message_id, payload) VALUES (?, ?, ?) "
                          "ON CONFLICT(session,message_id) DO NOTHING",
-                         (message.platform, message.message_id, json.dumps(payload, ensure_ascii=False)))
+                         (session_id, message.message_id, json.dumps(payload, ensure_ascii=False)))
             ready = conn.execute("SELECT 1 FROM pending WHERE session=? LIMIT 1 OFFSET ?",
-                                 (message.platform, threshold - 1)).fetchone()
-            return [message.platform] if ready else []
+                                 (session_id, threshold - 1)).fetchone()
+            return [session_id] if ready else []
 
     def _pending_window(self, session_id: str, threshold: int, *, consumed: int = 0) -> List[SessionMessage]:
         """从摘要窗口恢复消息与引用层级，不保存图片字节和宿主事件。"""
@@ -463,7 +465,7 @@ class ChatSummaryWritebackService:
             info = MessageInfo(user_info=UserInfo(**item.pop("sender")), group_info=GroupInfo(**group) if group else None)
             components = MessageSequence.from_dict(item.pop("components", []))
             messages.append(SessionMessage(
-                platform=session_id, session_id=session_id, message_info=info,
+                platform=item.pop("platform", session_id.partition(":")[0]), session_id=session_id, message_info=info,
                 raw_message=components, **item,
             ))
         return messages

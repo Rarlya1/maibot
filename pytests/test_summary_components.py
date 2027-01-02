@@ -174,7 +174,7 @@ class SummaryComponentsTest(TestCase):
         # 引用机器人不等于当前发送者是机器人。
         self.assertFalse(bots["发送者"])
 
-    def test_reply_recursion_depth_limit(self) -> None:
+    def test_reply_does_not_expand_older_quotes(self) -> None:
         now = time.time()
         chain = [message("r0", "200", "被引用者", [TextComponent("第一层")], received_at=now)]
         for index in range(1, MAX_NESTING_DEPTH + 2):
@@ -184,7 +184,10 @@ class SummaryComponentsTest(TestCase):
                 received_at=now,
             ))
         history, _ = self.context(chain).render()
-        self.assertIn("已达嵌套上限", history)
+        last_line = history.splitlines()[-1]
+        self.assertIn(f"正文{MAX_NESTING_DEPTH}", last_line)
+        self.assertNotIn(f"正文{MAX_NESTING_DEPTH - 1}", last_line)
+        self.assertEqual(last_line.count("引用 "), 1)
 
     def test_forward_depth_limit(self) -> None:
         too_deep = message("d1", "100", "发送者", [nested_forward(MAX_NESTING_DEPTH + 1)], received_at=time.time())

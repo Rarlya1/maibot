@@ -41,6 +41,39 @@ from .transaction import ConnectionTransaction
 logger = get_logger("A_Memorix.MetadataStore")
 
 
+# 管理页、来源统计与会话选择共用同一份段落归属；无会话的全局资料保留空归属。
+PARAGRAPH_SCOPE_CTE = """
+    WITH owners AS (
+        SELECT p.hash, CAST(owner.value AS TEXT) AS chat_id
+        FROM paragraphs p, json_tree(json_extract(p.metadata, '$.chat_id', '$.chat_ids',
+            '$.session_id', '$.session_ids', '$.stream_id', '$.stream_ids')) owner
+        WHERE owner.type IN ('text','integer') AND owner.value!=''
+        UNION
+        SELECT paragraph_hash, json_extract(metadata_json,'$.chat_id')
+        FROM external_memory_refs WHERE json_extract(metadata_json,'$.chat_id')!=''
+        UNION
+        SELECT hash, substr(source,14) FROM paragraphs WHERE source LIKE 'chat_summary:%'
+    ), paragraph_owners AS (
+        SELECT hash, chat_id, COUNT(*) OVER (PARTITION BY hash) AS owner_count FROM owners
+    ), scoped_paragraphs AS (
+        SELECT p.hash, COALESCE(o.chat_id,'') AS chat_id, p.content, p.access_count,
+               p.created_at, p.updated_at, p.deleted_at, p.is_deleted,
+               CASE WHEN (b.value IS NOT NULL OR o.owner_count>1) AND instr(p.source,':')>0
+                    THEN COALESCE(json_extract(b.value,'$.source_type'), substr(p.source,1,instr(p.source,':')-1))
+                         || ':' || o.chat_id
+                    ELSE p.source END AS source,
+               CASE WHEN o.owner_count>1 OR b.value IS NOT NULL THEN COALESCE(b.value,'{}') END AS binding
+        FROM paragraphs p LEFT JOIN paragraph_owners o ON p.hash=o.hash
+        LEFT JOIN json_each(p.metadata, '$.dedup_chat_bindings') b ON b.key=o.chat_id
+    ), scoped_relations AS (
+        SELECT r.*, p.chat_id, p.hash AS evidence_hash, p.content AS evidence
+        FROM relations r JOIN paragraph_relations pr ON pr.relation_hash=r.hash
+        JOIN scoped_paragraphs p ON pr.paragraph_hash=p.hash AND p.is_deleted=0
+        WHERE p.binding IS NULL OR r.hash IN (SELECT value FROM json_each(p.binding,'$.dedup_relation_hashes'))
+    )
+"""
+
+
 class MetadataStore(
     MetadataSchemaMixin,
     MetadataFTSMixin,

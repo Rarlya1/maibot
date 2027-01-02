@@ -142,6 +142,7 @@ class ReceiveEvents:
                     await run_sync_work(
                         observe_identity, kernel.metadata_store, platform=session_id, user_id=person.user_id,
                         aliases=[person.user_nickname, user.user_cardname or ""], group_id=group_id,
+                        message_platform=message.platform,
                     )
             if (
                 global_config.a_memorix.integration.person_fact_writeback_enabled
@@ -152,12 +153,13 @@ class ReceiveEvents:
                     self.memory_flow.fact_writeback.evidence_window, session_id, message.message_id, message, learning_text,
                 )
                 event.set_extra("maibot_fact_text", learning_text)
-            message = replace(message, platform=session_id)
             # 被过滤的转发和引用不能经展开后的宿主字符串重新进入摘要。
-            message.processed_plain_text = (
-                learning_text if isinstance(source_chain, list) or self.memory_config["memory_filter_enabled"] else text
+            message = replace(
+                message,
+                processed_plain_text=(
+                    learning_text if isinstance(source_chain, list) or self.memory_config["memory_filter_enabled"] else text
+                ),
             )
-            message.received_at = message.timestamp.timestamp()
             if self.image_memory_enabled:
                 message.image_paths = [
                     path for path, _ in iter_message_image_components(event.get_messages())

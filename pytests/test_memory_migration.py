@@ -11,8 +11,7 @@ import sqlite3
 
 from maibot.scripts.migrate_maibot_memory import migrate
 from maibot.src.A_memorix.core.runtime.runtime_writer_lock import RuntimeWriterLock
-from maibot.src.A_memorix.core.storage.metadata_store import MetadataStore
-from maibot.src.A_memorix.core.utils.memory_scope import PARAGRAPH_SCOPE_CTE
+from maibot.src.A_memorix.core.storage.metadata_store import PARAGRAPH_SCOPE_CTE, MetadataStore
 from maibot.src.person_info.reset_session_profiles import reset_session_profiles
 
 

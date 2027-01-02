@@ -16,10 +16,10 @@
 
 import json
 
-from ....common.logger import get_logger
-from .....astrbot_compat.event import AstrMessageEvent
-from ....config.config import global_config
-from ....services.memory_service import MEMORY_RESULT_MAX_CHARS
+from ...src.common.logger import get_logger
+from ...src.config.config import global_config
+from ...src.services.memory_service import MEMORY_RESULT_MAX_CHARS
+from ..event import AstrMessageEvent
 
 logger = get_logger("maisaka_memory_tools")
 
@@ -58,6 +58,7 @@ _PROFILE_SCHEMA = {
 
 _STATS_SCHEMA = {"type": "object", "properties": {}}
 
+
 class MemoryTools:
     """记忆工具的定义、注册与执行。"""
 
@@ -78,7 +79,7 @@ class MemoryTools:
             return
         if not global_config.a_memorix.plugin.enabled or not global_config.memory_tuning.agent_tools_enabled:
             return
-        from .....astrbot_compat.core.tooling import FunctionTool
+        from .tooling import FunctionTool
 
         tools = [
             FunctionTool(

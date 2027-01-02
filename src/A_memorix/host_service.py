@@ -32,6 +32,7 @@ class AMemorixHostService:
         self._idle = asyncio.Event()
         self._idle.set()
         self._kernel: Optional[SDKMemoryKernel] = None
+        # 宿主同步发布目标配置，运行中的请求继续持有原 kernel.config。
         self._config: Dict[str, Any] = {}
         self.reload_callbacks = set()
         self._closed = False
@@ -65,7 +66,7 @@ class AMemorixHostService:
         self._config = {
             'storage': {'data_dir': str(plugin.data_dir / 'a-memorix')},
             'embedding': {
-                'dimension': dimension, 'model_name': plugin._embedding_model_name() or 'auto',
+                'dimension': dimension, 'model_name': 'auto',
                 'fallback': {'enabled': True, 'allow_metadata_only_write': True},
                 'paragraph_vector_backfill': {
                     key: cfg['memory_vector_backfill_' + key]
@@ -96,6 +97,7 @@ class AMemorixHostService:
             },
             'advanced': {'debug': cfg['memory_debug']},
         }
+        # 正在重建的向量任务须在排空请求前收到模型变更通知。
         for callback in tuple(self.reload_callbacks):
             callback(('a_memorix',))
 
@@ -106,26 +108,39 @@ class AMemorixHostService:
             self._kernel = None
             set_runtime_kernel(None)
 
+    async def _ensure_kernel(self) -> SDKMemoryKernel:
+        """在入口锁内应用最新配置；初始化期间也可能收到宿主的同步配置更新。"""
+        while True:
+            if self._closed or not global_config.a_memorix.plugin.enabled:
+                await self._close_kernel()
+                raise RuntimeError("A_memorix 已关闭")
+            config = self._config
+            if self._kernel is not None:
+                if self._kernel.config == config:
+                    return self._kernel
+                await self._close_kernel()
+                continue
+            kernel = SDKMemoryKernel(plugin_root=package_root(), config=config)
+            await run_sync_work(reset_session_profiles, kernel.data_dir)
+            await kernel.initialize()
+            if config != self._config or not global_config.a_memorix.plugin.enabled:
+                await kernel.shutdown()
+                continue
+            self._kernel = kernel
+            set_runtime_kernel(kernel)
+            return kernel
+
     async def get_kernel(self) -> SDKMemoryKernel:
         async with self._lock:
-            if self._closed or not global_config.a_memorix.plugin.enabled:
-                raise RuntimeError("A_memorix 已关闭")
-            if self._kernel is not None and self._kernel.config != self._config:
-                await self._close_kernel()
-            if self._kernel is None:
-                kernel = SDKMemoryKernel(plugin_root=package_root(), config=self._config)
-                await run_sync_work(reset_session_profiles, kernel.data_dir)
-                await kernel.initialize()
-                self._kernel = kernel
-                set_runtime_kernel(kernel)
-            return self._kernel
+            return await self._ensure_kernel()
 
     @asynccontextmanager
     async def use_kernel(self) -> AsyncIterator[SDKMemoryKernel]:
         """请求并发运行；换库和关库在入口锁内等待最后一个使用者退出。"""
-        kernel = await self.get_kernel()
-        self._active_calls += 1
-        self._idle.clear()
+        async with self._lock:
+            kernel = await self._ensure_kernel()
+            self._active_calls += 1
+            self._idle.clear()
         try:
             yield kernel
         finally:
@@ -322,11 +337,11 @@ class AMemorixHostService:
 
         if component_name in {"ingest_summary", "ingest_text"}:
             return {
-                "success": True,
+                "success": False,
                 "disabled": True,
                 "reason": reason,
                 "stored_ids": [],
-                "skipped_ids": [reason],
+                "skipped_ids": [],
                 "detail": reason,
             }
 

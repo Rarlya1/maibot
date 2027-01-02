@@ -7,6 +7,7 @@ import json
 import time
 import unicodedata
 
+from ...storage.metadata_store import PARAGRAPH_SCOPE_CTE
 from ...utils import profile_policy
 from ...utils.async_work import cancellation_safe_to_thread
 from ...utils.feedback_policy import (
@@ -14,7 +15,6 @@ from ...utils.feedback_policy import (
     feedback_cfg_profile_refresh_enabled,
     feedback_cfg_reconcile_batch_size,
 )
-from ...utils.memory_scope import PARAGRAPH_SCOPE_CTE
 from ...utils.metadata import coerce_metadata_dict
 from ...utils.profile_evidence import profile_evidence_type_from_source, profile_relation_content
 from ...utils.runtime_payloads import tokens
